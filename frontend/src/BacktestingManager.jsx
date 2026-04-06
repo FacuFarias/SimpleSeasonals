@@ -1,0 +1,2174 @@
+import { useEffect, useMemo, useState } from 'react'
+import BacktestVisualization from './BacktestVisualization'
+import {
+  createBacktestJob,
+  createCustomAlgorithm,
+  deleteCustomAlgorithm,
+  deleteBacktestJob,
+  fetchAlgorithms,
+  fetchBacktestCatalog,
+  fetchBestBacktestPair,
+  fetchChartData,
+  fetchBacktestJob,
+  fetchBacktestJobs,
+  findBestBacktestPair,
+  promoteBacktestJob,
+  toggleAlgorithm,
+  updateCustomAlgorithm,
+} from './api'
+import { mergeBacktestCatalog, resolveSeasonalVisualization } from './backtestCatalog'
+
+export default function BacktestingManager({ pushToast, onAlgorithmSaved, initialSelection = null }) {
+  const [catalog, setCatalog] = useState({ algorithms: [], datasets: [], max_combinations: 0 })
+  const [catalogLoading, setCatalogLoading] = useState(true)
+  const [jobsLoading, setJobsLoading] = useState(true)
+  const [jobs, setJobs] = useState([])
+  const [previewDatasetCandles, setPreviewDatasetCandles] = useState([])
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [selectedAssetKey, setSelectedAssetKey] = useState('')
+  const [assetSearchQuery, setAssetSearchQuery] = useState('')
+  const [assetSearchOpen, setAssetSearchOpen] = useState(false)
+  const [selectedAlgorithmId, setSelectedAlgorithmId] = useState('')
+  const [selectedDatasetId, setSelectedDatasetId] = useState('')
+  const [parameterConfig, setParameterConfig] = useState({})
+  const [selectedJobId, setSelectedJobId] = useState('')
+  const [selectedJob, setSelectedJob] = useState(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [promoting, setPromoting] = useState(false)
+  const [togglingAlerts, setTogglingAlerts] = useState(false)
+  const [deletingTemporalityId, setDeletingTemporalityId] = useState('')
+  const [deletingJobId, setDeletingJobId] = useState('')
+  const [onlySelectedAssetJobs, setOnlySelectedAssetJobs] = useState(false)
+  const [sidebarTab, setSidebarTab] = useState('saved')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [error, setError] = useState('')
+  const [manualSelectionRequestId, setManualSelectionRequestId] = useState(0)
+  const [manualSelectionPeriod, setManualSelectionPeriod] = useState(null)
+  const [saveModalOpen, setSaveModalOpen] = useState(false)
+  const [manualTemporalityName, setManualTemporalityName] = useState('')
+  const [savingManualTemporality, setSavingManualTemporality] = useState(false)
+  const [draftingManualTemporality, setDraftingManualTemporality] = useState(false)
+  const [previewConfig, setPreviewConfig] = useState(() => buildInitialPreviewConfig())
+  const [resolvingBestPair, setResolvingBestPair] = useState(false)
+  const [bestPairProgressPct, setBestPairProgressPct] = useState(0)
+  const [displayedTradesPreview, setDisplayedTradesPreview] = useState([])
+
+  const assetOptions = useMemo(() => {
+    const byKey = new Map()
+    catalog.datasets.forEach((dataset) => {
+      const symbol = String(dataset.symbol || '').trim()
+      const market = String(dataset.market || '').trim()
+      const key = `${symbol}::${market}`
+      if (!symbol || byKey.has(key)) {
+        return
+      }
+      byKey.set(key, {
+        key,
+        symbol,
+        market,
+        assetClass: String(dataset.asset_class || '').trim(),
+        label: market ? `${symbol} · ${market}` : symbol,
+      })
+    })
+    return Array.from(byKey.values())
+  }, [catalog.datasets])
+
+  const assetDatasets = useMemo(() => {
+    if (!selectedAssetKey) {
+      return []
+    }
+    return catalog.datasets.filter((dataset) => `${String(dataset.symbol || '').trim()}::${String(dataset.market || '').trim()}` === selectedAssetKey)
+  }, [catalog.datasets, selectedAssetKey])
+
+  const savedTemporalities = useMemo(() => {
+    if (!selectedAssetKey) {
+      return []
+    }
+    return catalog.algorithms
+      .filter((algorithm) => `${String(algorithm.symbol || '').trim()}::${String(algorithm.market || '').trim()}` === selectedAssetKey)
+      .sort((left, right) => String(left.name || '').localeCompare(String(right.name || '')))
+  }, [catalog.algorithms, selectedAssetKey])
+
+  const selectedAssetOption = useMemo(
+    () => assetOptions.find((item) => item.key === selectedAssetKey) || null,
+    [assetOptions, selectedAssetKey],
+  )
+
+  const filteredAssetOptions = useMemo(() => {
+    const query = assetSearchQuery.trim().toLowerCase()
+    if (!query) {
+      return assetOptions
+    }
+    return assetOptions.filter((item) => {
+      const haystack = `${item.symbol} ${item.market} ${item.label}`.toLowerCase()
+      return haystack.includes(query)
+    })
+  }, [assetOptions, assetSearchQuery])
+
+  const selectedAlgorithm = useMemo(
+    () => savedTemporalities.find((item) => item.id === selectedAlgorithmId) || catalog.algorithms.find((item) => item.id === selectedAlgorithmId) || null,
+    [savedTemporalities, catalog.algorithms, selectedAlgorithmId],
+  )
+
+  const selectedDataset = useMemo(
+    () => catalog.datasets.find((item) => item.id === selectedDatasetId) || null,
+    [catalog.datasets, selectedDatasetId],
+  )
+
+  const lockedDatasetId = selectedAlgorithm?.bound_dataset_id || ''
+  const datasetOptions = lockedDatasetId
+    ? catalog.datasets.filter((item) => item.id === lockedDatasetId)
+    : assetDatasets
+
+  const previewSegments = useMemo(
+    () => buildDatasetPreviewSegments(previewDatasetCandles),
+    [previewDatasetCandles],
+  )
+
+  const canLaunchPreviewBacktest = useMemo(
+    () => Boolean(selectedDatasetId) && isPreviewConfigValid(previewConfig),
+    [previewConfig, selectedDatasetId],
+  )
+
+  useEffect(() => {
+    loadInitialState()
+  }, [])
+
+  useEffect(() => {
+    if (!assetOptions.length) {
+      return
+    }
+    if (!selectedAssetKey || !assetOptions.some((item) => item.key === selectedAssetKey)) {
+      setSelectedAssetKey(assetOptions[0].key)
+    }
+  }, [assetOptions, selectedAssetKey])
+
+  useEffect(() => {
+    if (!selectedAssetOption) {
+      return
+    }
+    setAssetSearchQuery(selectedAssetOption.label)
+  }, [selectedAssetOption])
+
+  useEffect(() => {
+    if (!savedTemporalities.length) {
+      setSelectedAlgorithmId('')
+      setSelectedJobId('')
+      return
+    }
+    if (!selectedAlgorithmId || !savedTemporalities.some((item) => item.id === selectedAlgorithmId)) {
+      setSelectedAlgorithmId(savedTemporalities[0].id)
+    }
+  }, [savedTemporalities, selectedAlgorithmId])
+
+  useEffect(() => {
+    if (!selectedAlgorithm) {
+      return
+    }
+    setParameterConfig(buildInitialParameterConfig(selectedAlgorithm.parameters))
+  }, [selectedAlgorithmId])
+
+  useEffect(() => {
+    setManualSelectionPeriod(null)
+    setSaveModalOpen(false)
+  }, [selectedAlgorithmId, selectedJobId])
+
+  useEffect(() => {
+    setDraftingManualTemporality(false)
+  }, [selectedAlgorithmId, selectedJobId, selectedAssetKey])
+
+  useEffect(() => {
+    if (selectedAlgorithmId || !manualSelectionPeriod) {
+      return
+    }
+    const entryRange = expandMonthDayRange(manualSelectionPeriod.start, 3)
+    const takeProfitRange = expandMonthDayRange(manualSelectionPeriod.end, 3)
+    setPreviewConfig((current) => ({
+      ...current,
+      entryStartMonth: String(entryRange.start.month),
+      entryStartDay: String(entryRange.start.day),
+      entryEndMonth: String(entryRange.end.month),
+      entryEndDay: String(entryRange.end.day),
+      takeProfitType: 'date',
+      takeProfitStartMonth: String(takeProfitRange.start.month),
+      takeProfitStartDay: String(takeProfitRange.start.day),
+      takeProfitEndMonth: String(takeProfitRange.end.month),
+      takeProfitEndDay: String(takeProfitRange.end.day),
+    }))
+  }, [manualSelectionPeriod, selectedAlgorithmId])
+
+  useEffect(() => {
+    if (!selectedAlgorithmId) {
+      setPreviewConfig(buildInitialPreviewConfig())
+    }
+  }, [selectedAssetKey, selectedAlgorithmId])
+
+  useEffect(() => {
+    if (!selectedAlgorithm?.bound_dataset_id) {
+      if (!datasetOptions.length) {
+        return
+      }
+      if (!datasetOptions.some((item) => item.id === selectedDatasetId)) {
+        setSelectedDatasetId(datasetOptions[0].id)
+      }
+      return
+    }
+    if (!catalog.datasets.some((item) => item.id === selectedAlgorithm.bound_dataset_id)) {
+      return
+    }
+    setSelectedDatasetId(selectedAlgorithm.bound_dataset_id)
+  }, [catalog.datasets, datasetOptions, selectedAlgorithm, selectedDatasetId])
+
+  useEffect(() => {
+    if (savedTemporalities.length || !selectedDatasetId) {
+      setPreviewDatasetCandles([])
+      return
+    }
+    let cancelled = false
+
+    async function loadPreview() {
+      setPreviewLoading(true)
+      try {
+        const payload = await fetchChartData(selectedDatasetId)
+        if (!cancelled) {
+          setPreviewDatasetCandles(Array.isArray(payload?.candles) ? payload.candles : [])
+        }
+      } catch (previewError) {
+        if (!cancelled) {
+          setPreviewDatasetCandles([])
+          setError(previewError.message)
+        }
+      } finally {
+        if (!cancelled) {
+          setPreviewLoading(false)
+        }
+      }
+    }
+
+    loadPreview()
+    return () => {
+      cancelled = true
+    }
+  }, [savedTemporalities.length, selectedDatasetId])
+
+  useEffect(() => {
+    if (!initialSelection || !catalog.algorithms.length || !catalog.datasets.length) {
+      return
+    }
+    const matchedInitialAlgorithm = initialSelection.algorithmId && catalog.algorithms.find((item) => item.id === initialSelection.algorithmId)
+      ? catalog.algorithms.find((item) => item.id === initialSelection.algorithmId)
+      : null
+    if (matchedInitialAlgorithm) {
+      setSelectedAssetKey(`${String(matchedInitialAlgorithm.symbol || '').trim()}::${String(matchedInitialAlgorithm.market || '').trim()}`)
+    }
+    if (initialSelection.algorithmId && catalog.algorithms.some((item) => item.id === initialSelection.algorithmId)) {
+      setSelectedAlgorithmId(initialSelection.algorithmId)
+    }
+    if (initialSelection.datasetId && catalog.datasets.some((item) => item.id === initialSelection.datasetId)) {
+      setSelectedDatasetId(initialSelection.datasetId)
+    }
+    if (initialSelection.jobId) {
+      setSelectedJobId(initialSelection.jobId)
+    }
+  }, [initialSelection, catalog.algorithms, catalog.datasets])
+
+  useEffect(() => {
+    if (!selectedJobId) {
+      setSelectedJob(null)
+      return
+    }
+    let cancelled = false
+    let timerId = 0
+
+    async function syncJob() {
+      try {
+        const job = await fetchBacktestJob(selectedJobId)
+        if (cancelled) {
+          return
+        }
+        setSelectedJob(job)
+        setJobs((current) => current.map((item) => (item.id === job.id ? job : item)))
+        if (job.status === 'pending' || job.status === 'running') {
+          timerId = window.setTimeout(syncJob, 1500)
+        }
+      } catch (loadError) {
+        if (!cancelled) {
+          setError(loadError.message)
+        }
+      }
+    }
+
+    syncJob()
+    return () => {
+      cancelled = true
+      if (timerId) {
+        window.clearTimeout(timerId)
+      }
+    }
+  }, [selectedJobId])
+
+  const matchingTemporalityJobs = useMemo(() => {
+    if (!selectedAlgorithmId) {
+      return []
+    }
+    return jobs.filter((job) => job.algorithm_id === selectedAlgorithmId)
+  }, [jobs, selectedAlgorithmId])
+
+  useEffect(() => {
+    if (!selectedAlgorithmId) {
+      setSelectedJobId('')
+      return
+    }
+    const preferredJob = matchingTemporalityJobs.find((job) => job.id === selectedJobId)
+      || matchingTemporalityJobs.find((job) => job.status === 'completed')
+      || matchingTemporalityJobs[0]
+      || null
+    setSelectedJobId(preferredJob?.id || '')
+  }, [selectedAlgorithmId, matchingTemporalityJobs])
+
+  async function loadInitialState(preferredSelection = null) {
+    setCatalogLoading(true)
+    setJobsLoading(true)
+    setError('')
+    try {
+      const [catalogPayload, algorithmsPayload, jobsPayload] = await Promise.all([fetchBacktestCatalog(), fetchAlgorithms(), fetchBacktestJobs()])
+      const mergedCatalog = mergeBacktestCatalog(catalogPayload, algorithmsPayload)
+      setCatalog(mergedCatalog)
+      setJobs(jobsPayload)
+      const firstAlgorithm = mergedCatalog.algorithms[0]
+      const firstDataset = mergedCatalog.datasets[0]
+      const selection = preferredSelection || initialSelection || {}
+      const resolvedAlgorithm = selection.algorithmId && mergedCatalog.algorithms.some((item) => item.id === selection.algorithmId)
+        ? mergedCatalog.algorithms.find((item) => item.id === selection.algorithmId)
+        : (firstAlgorithm || null)
+      const fallbackAssetKey = resolvedAlgorithm
+        ? `${String(resolvedAlgorithm.symbol || '').trim()}::${String(resolvedAlgorithm.market || '').trim()}`
+        : (firstDataset ? `${String(firstDataset.symbol || '').trim()}::${String(firstDataset.market || '').trim()}` : '')
+      const resolvedAssetKey = selection.assetKey && mergedCatalog.datasets.some((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === selection.assetKey)
+        ? selection.assetKey
+        : fallbackAssetKey
+      const datasetsForAsset = mergedCatalog.datasets.filter((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === resolvedAssetKey)
+      const resolvedDatasetId = selection.datasetId && mergedCatalog.datasets.some((item) => item.id === selection.datasetId)
+        ? selection.datasetId
+        : (resolvedAlgorithm?.bound_dataset_id || datasetsForAsset[0]?.id || firstDataset?.id || '')
+      const matchingJobsForAlgorithm = resolvedAlgorithm ? jobsPayload.filter((item) => item.algorithm_id === resolvedAlgorithm.id) : []
+      const resolvedJobId = selection.jobId && jobsPayload.some((item) => item.id === selection.jobId)
+        ? selection.jobId
+        : (matchingJobsForAlgorithm.find((item) => item.status === 'completed')?.id || matchingJobsForAlgorithm[0]?.id || jobsPayload[0]?.id || '')
+
+      setSelectedAssetKey(resolvedAssetKey)
+      setSelectedAlgorithmId(resolvedAlgorithm?.id || '')
+      setSelectedDatasetId(resolvedDatasetId)
+      setSelectedJobId(resolvedJobId)
+    } catch (loadError) {
+      setError(loadError.message)
+    } finally {
+      setCatalogLoading(false)
+      setJobsLoading(false)
+    }
+  }
+
+  function handleOpenSaveModal() {
+    if (!manualSelectionPeriod || !selectedDataset) {
+      return
+    }
+    setManualTemporalityName(buildManualTemporalityName(selectedDataset, manualSelectionPeriod))
+    setSaveModalOpen(true)
+  }
+
+  function handleCloseSaveModal() {
+    if (savingManualTemporality) {
+      return
+    }
+    setSaveModalOpen(false)
+  }
+
+  async function handleSaveManualTemporality(event) {
+    event.preventDefault()
+    if (!manualSelectionPeriod || !selectedDataset) {
+      pushToast('Primero define una temporalidad manual sobre el grafico.', 'error')
+      return
+    }
+
+    const trimmedName = manualTemporalityName.trim()
+    if (!trimmedName) {
+      pushToast('Ingresa un nombre para la temporalidad.', 'error')
+      return
+    }
+
+    setSavingManualTemporality(true)
+    try {
+      const created = await createCustomAlgorithm(buildManualTemporalityPayload({
+        name: trimmedName,
+        dataset: selectedDataset,
+        period: manualSelectionPeriod,
+      }))
+      const createdAlgorithmId = String(created?.id || created?.slug || '').trim()
+      if (!createdAlgorithmId) {
+        throw new Error('La temporalidad se creo sin identificador valido')
+      }
+      const createdJob = await createBacktestJob({
+        algorithm_id: createdAlgorithmId,
+        dataset_id: selectedDataset.id,
+        parameters: buildManualJobParameters(manualSelectionPeriod),
+      })
+
+      setSaveModalOpen(false)
+      setSidebarTab('saved')
+      setJobs((current) => [createdJob, ...current.filter((item) => item.id !== createdJob.id)])
+      await loadInitialState({
+        assetKey: `${String(created.symbol || selectedDataset.symbol || '').trim()}::${String(created.market || selectedDataset.market || '').trim()}`,
+        algorithmId: createdAlgorithmId,
+        datasetId: selectedDataset.id,
+        jobId: createdJob.id,
+      })
+      await onAlgorithmSaved?.()
+      pushToast(`Temporalidad guardada y lanzada: ${created.name || trimmedName}`, 'success')
+    } catch (saveError) {
+      pushToast(`No se pudo guardar la temporalidad: ${saveError.message}`, 'error')
+    } finally {
+      setSavingManualTemporality(false)
+    }
+  }
+
+  async function handleCreateJob() {
+    setSubmitting(true)
+    setError('')
+    try {
+      if (!selectedAlgorithmId) {
+        if (!selectedDataset || !isPreviewConfigValid(previewConfig)) {
+          throw new Error('Completa al menos la entrada MM-DD para lanzar el backtest')
+        }
+        const created = await createCustomAlgorithm(buildPreviewTemporalityPayload({
+          dataset: selectedDataset,
+          config: previewConfig,
+        }))
+        const createdAlgorithmId = String(created?.id || created?.slug || '').trim()
+        if (!createdAlgorithmId) {
+          throw new Error('La temporalidad rapida se creo sin identificador valido')
+        }
+        const job = await createBacktestJob({
+          algorithm_id: createdAlgorithmId,
+          dataset_id: selectedDatasetId,
+          parameters: buildPreviewJobParameters(previewConfig),
+        })
+        setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
+        await loadInitialState({
+          assetKey: `${String(created.symbol || selectedDataset.symbol || '').trim()}::${String(created.market || selectedDataset.market || '').trim()}`,
+          algorithmId: createdAlgorithmId,
+          datasetId: selectedDatasetId,
+          jobId: job.id,
+        })
+        pushToast('Temporalidad creada y backtest lanzado desde la configuracion rapida.', 'success')
+        return
+      }
+
+      const job = await createBacktestJob({
+        algorithm_id: selectedAlgorithmId,
+        dataset_id: selectedDatasetId,
+        parameters: parameterConfig,
+      })
+      setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
+      setSelectedJobId(job.id)
+      pushToast('Job seasonal creado. El progreso se actualiza automaticamente.', 'success')
+    } catch (submitError) {
+      setError(submitError.message)
+      pushToast(`No se pudo crear el job: ${submitError.message}`, 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handlePromote() {
+    if (!selectedJob) {
+      return
+    }
+    setPromoting(true)
+    try {
+      const algorithm = await promoteBacktestJob(selectedJob.id)
+      pushToast(`Variante guardada para alertas: ${algorithm.name}`, 'success')
+      await onAlgorithmSaved?.()
+      const refreshed = await fetchBacktestJob(selectedJob.id)
+      setSelectedJob(refreshed)
+      setJobs((current) => current.map((item) => (item.id === refreshed.id ? refreshed : item)))
+    } catch (promotionError) {
+      pushToast(`No se pudo guardar la variante: ${promotionError.message}`, 'error')
+    } finally {
+      setPromoting(false)
+    }
+  }
+
+  function handleAssetSearchSelect(assetKey) {
+    setSelectedAssetKey(assetKey)
+    setAssetSearchOpen(false)
+  }
+
+  function updatePreviewConfig(field, value) {
+    setPreviewConfig((current) => ({
+      ...current,
+      [field]: value,
+    }))
+  }
+
+  async function handleToggleAlerts() {
+    if (!selectedAlgorithm?.id) {
+      return
+    }
+    const nextEnabled = !Boolean(selectedAlgorithm.enabled)
+    setTogglingAlerts(true)
+    try {
+      await toggleAlgorithm(selectedAlgorithm.id, nextEnabled)
+      const algorithmsPayload = await fetchAlgorithms()
+      setCatalog((current) => mergeBacktestCatalog(current, algorithmsPayload))
+      pushToast(nextEnabled ? 'Alertas activadas para la temporalidad seleccionada.' : 'Alertas desactivadas para la temporalidad seleccionada.', 'success')
+      await onAlgorithmSaved?.()
+    } catch (toggleError) {
+      pushToast(`No se pudo actualizar las alertas: ${toggleError.message}`, 'error')
+    } finally {
+      setTogglingAlerts(false)
+    }
+  }
+
+  async function handleDeleteTemporality(algorithm) {
+    const algorithmId = String(algorithm?.id || '').trim()
+    const algorithmName = String(algorithm?.name || algorithmId).trim()
+    if (!algorithmId) {
+      return
+    }
+    const confirmed = window.confirm(`Eliminar la temporalidad ${algorithmName}? Esto tambien elimina sus backtests guardados.`)
+    if (!confirmed) {
+      return
+    }
+
+    setDeletingTemporalityId(algorithmId)
+    try {
+      await deleteCustomAlgorithm(algorithmId)
+      const [catalogPayload, algorithmsPayload, jobsPayload] = await Promise.all([fetchBacktestCatalog(), fetchAlgorithms(), fetchBacktestJobs()])
+      setCatalog(mergeBacktestCatalog(catalogPayload, algorithmsPayload))
+      setJobs(jobsPayload)
+      if (selectedAlgorithmId === algorithmId) {
+        setSelectedAlgorithmId('')
+        setSelectedJobId('')
+      }
+      pushToast(`Temporalidad eliminada: ${algorithmName}`, 'success')
+      await onAlgorithmSaved?.()
+    } catch (deleteError) {
+      pushToast(`No se pudo eliminar la temporalidad: ${deleteError.message}`, 'error')
+    } finally {
+      setDeletingTemporalityId('')
+    }
+  }
+
+  async function handleDeleteJob(jobId) {
+    const targetJob = jobs.find((item) => item.id === jobId)
+    if (!targetJob || !isJobDeletable(targetJob.status)) {
+      pushToast('Solo se pueden eliminar jobs completados o fallidos.', 'error')
+      return
+    }
+    const confirmed = window.confirm(`Eliminar el job ${jobId.slice(0, 8)}? Esta accion limpia el historial de esa ejecucion.`)
+    if (!confirmed) {
+      return
+    }
+    setDeletingJobId(jobId)
+    try {
+      await deleteBacktestJob(jobId)
+      const nextJobs = jobs.filter((item) => item.id !== jobId)
+      setJobs(nextJobs)
+      if (selectedJobId === jobId) {
+        setSelectedJobId(nextJobs[0]?.id || '')
+        if (!nextJobs.length) {
+          setSelectedJob(null)
+        }
+      }
+      pushToast('Job eliminado del historial.', 'success')
+    } catch (deleteError) {
+      pushToast(`No se pudo eliminar el job: ${deleteError.message}`, 'error')
+    } finally {
+      setDeletingJobId('')
+    }
+  }
+
+  function updateParameterMode(name, mode) {
+    setParameterConfig((current) => {
+      const next = { ...current }
+      const definition = selectedAlgorithm?.parameters.find((item) => item.name === name)
+      if (!definition) {
+        return current
+      }
+      if (mode === 'best') {
+        next[name] = {
+          ...current[name],
+          mode: 'best',
+          value: definition.default,
+          start: current[name]?.start ?? definition.default,
+          end: current[name]?.end ?? definition.default,
+          step: current[name]?.step ?? definition.step,
+        }
+      } else if (mode === 'range') {
+        next[name] = {
+          mode: 'range',
+          start: current[name]?.start ?? definition.default,
+          end: current[name]?.end ?? definition.default,
+          step: current[name]?.step ?? definition.step,
+        }
+      } else {
+        next[name] = {
+          mode: 'fixed',
+          value: current[name]?.value ?? definition.default,
+          start: current[name]?.start ?? definition.default,
+          end: current[name]?.end ?? definition.default,
+          step: current[name]?.step ?? definition.step,
+        }
+      }
+      return next
+    })
+  }
+
+  function updateParameterValue(name, field, value) {
+    setParameterConfig((current) => ({
+      ...current,
+      [name]: {
+        ...current[name],
+        [field]: value,
+      },
+    }))
+  }
+
+  const parameterGroups = useMemo(
+    () => groupParameters(selectedAlgorithm?.parameters || []),
+    [selectedAlgorithm],
+  )
+
+  const bestReferenceJob = useMemo(
+    () => findBestReferenceJob(jobs, selectedAlgorithmId, selectedDatasetId),
+    [jobs, selectedAlgorithmId, selectedDatasetId],
+  )
+
+  const visibleJobs = useMemo(() => {
+    if (!onlySelectedAssetJobs || !selectedDataset?.symbol) {
+      return jobs
+    }
+    return jobs.filter((job) => job.dataset?.symbol === selectedDataset.symbol)
+  }, [jobs, onlySelectedAssetJobs, selectedDataset])
+
+  const bestReferenceParameters = useMemo(
+    () => bestReferenceJob?.result?.best_result?.parameters || {},
+    [bestReferenceJob],
+  )
+
+  const estimatedCombinations = useMemo(() => {
+    if (!selectedAlgorithm) {
+      return 0
+    }
+    return selectedAlgorithm.parameters.reduce((total, parameter) => {
+      const config = parameterConfig[parameter.name]
+      if (!config || config.mode !== 'range' || parameter.type === 'bool') {
+        return total
+      }
+      const start = Number(config.start)
+      const end = Number(config.end)
+      const step = Number(config.step)
+      if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step) || step <= 0 || end < start) {
+        return total
+      }
+      const count = Math.floor((end - start) / step) + 1
+      return total * Math.max(count, 1)
+    }, 1)
+  }, [parameterConfig, selectedAlgorithm])
+
+  const canPromote = Boolean(
+    selectedJob &&
+      selectedJob.status === 'completed' &&
+      selectedJob.dataset?.asset_class === 'crypto' &&
+      !selectedJob.created_algorithm_slug,
+  )
+
+  const selectedJobSegments = useMemo(
+    () => (selectedJob?.result?.best_result ? buildVisualizationSegments(selectedJob.result.best_result) : null),
+    [selectedJob],
+  )
+
+  const activeSeasonalVisualization = useMemo(
+    () => (draftingManualTemporality
+      ? null
+      : resolveSeasonalVisualization(selectedAlgorithm?.seasonal_visualization, selectedJob?.result?.best_result?.parameters || null)),
+    [draftingManualTemporality, selectedAlgorithm, selectedJob],
+  )
+
+  const activeMetrics = useMemo(
+    () => resolvePrimaryMetrics(selectedJob),
+    [selectedJob],
+  )
+
+  const seasonalsDashboardStats = useMemo(
+    () => ([
+      {
+        label: 'NET',
+        value: formatMetric(activeMetrics.net_profit_pct, '%'),
+        tone: resolveMetricTone(activeMetrics.net_profit_pct),
+      },
+      {
+        label: 'DD',
+        value: formatMetric(activeMetrics.max_drawdown_pct, '%'),
+        tone: 'drawdown',
+      },
+      {
+        label: 'PF',
+        value: formatMetric(activeMetrics.profit_factor),
+        tone: 'neutral',
+      },
+      {
+        label: 'TRADES',
+        value: formatMetric(activeMetrics.total_trades, '', 0),
+        tone: 'neutral',
+      },
+      {
+        label: 'TEMP',
+        value: String(savedTemporalities.length).padStart(2, '0'),
+        tone: savedTemporalities.length ? 'profit' : 'neutral',
+      },
+      {
+        label: 'RUNS',
+        value: String(selectedAlgorithmId ? matchingTemporalityJobs.length : jobs.length).padStart(2, '0'),
+        tone: 'info',
+      },
+    ]),
+    [activeMetrics, jobs.length, matchingTemporalityJobs.length, savedTemporalities.length, selectedAlgorithmId],
+  )
+
+  const dashboardSummary = useMemo(() => {
+    const currentFocus = selectedAlgorithm?.name
+      ? `Temporalidad activa ${selectedAlgorithm.name}`
+      : selectedAssetOption?.label
+        ? `Modo preview sobre ${selectedAssetOption.label}`
+        : 'Monitor estacional listo para exploracion'
+
+    if (selectedJob?.status === 'running') {
+      return `${currentFocus}. El backtest sigue ejecutandose y la vista se sincroniza en tiempo real.`
+    }
+
+    if (selectedJob?.status === 'completed') {
+      return `${currentFocus}. Ultima corrida completada sobre ${selectedDataset?.label || selectedAssetOption?.label || 'el dataset actual'} con metricas cargadas en el radar central.`
+    }
+
+    if (previewSegments) {
+      return `${currentFocus}. Puedes marcar una ventana manual en el grafico, probar mejores pares y guardar una seasonal sin salir del tablero.`
+    }
+
+    return `${currentFocus}. Selecciona activo, configura parametros y dispara nuevas corridas desde el panel lateral.`
+  }, [previewSegments, selectedAlgorithm, selectedAssetOption, selectedDataset, selectedJob])
+
+  function handleDisplayedTradesChange(nextTrades) {
+    setDisplayedTradesPreview((current) => {
+      if (areTradeCollectionsEqual(current, nextTrades)) {
+        return current
+      }
+      return Array.isArray(nextTrades) ? nextTrades : []
+    })
+  }
+
+  async function handleResolveBestPair(visibleRange) {
+    if (!selectedDatasetId) {
+      throw new Error('No hay dataset seleccionado para evaluar el mejor par')
+    }
+
+    const baseParams = selectedAlgorithmId
+      ? {
+          ...(selectedAlgorithm?.base_params || {}),
+          ...((selectedJob?.result?.best_result?.parameters || {})),
+        }
+      : buildPreviewTemporalityPayload({ dataset: selectedDataset, config: previewConfig }).params
+
+    setResolvingBestPair(true)
+    setBestPairProgressPct(0)
+    try {
+      const quarterDefinitions = [
+        { quarter: 1, name: 'MEJOR PAR 1Q' },
+        { quarter: 2, name: 'MEJOR PAR 2Q' },
+        { quarter: 3, name: 'MEJOR PAR 3Q' },
+        { quarter: 4, name: 'MEJOR PAR 4Q' },
+      ]
+      const savedAlgorithmIds = []
+
+      for (let index = 0; index < quarterDefinitions.length; index += 1) {
+        const quarterDefinition = quarterDefinitions[index]
+        const task = await findBestBacktestPair({
+          dataset_id: selectedDatasetId,
+          base_params: baseParams,
+          range_start: visibleRange?.start || '',
+          range_end: visibleRange?.end || '',
+          entry_quarter: quarterDefinition.quarter,
+        })
+        const taskId = String(task?.id || '').trim()
+        if (!taskId) {
+          throw new Error(`La busqueda de ${quarterDefinition.name} se inicio sin identificador`)
+        }
+
+        let currentTask = task
+        while (currentTask && currentTask.status !== 'completed') {
+          if (currentTask.status === 'failed') {
+            throw new Error(currentTask.error || currentTask.message || `La busqueda de ${quarterDefinition.name} fallo`)
+          }
+          const quarterProgress = Number(currentTask.progress_pct || 0)
+          setBestPairProgressPct((((index * 100) + quarterProgress) / quarterDefinitions.length))
+          await waitForBestPairPoll(700)
+          currentTask = await fetchBestBacktestPair(taskId)
+        }
+
+        const payload = currentTask?.result || null
+        if (!payload?.period) {
+          throw new Error(`No se pudo resolver ${quarterDefinition.name}`)
+        }
+
+        setBestPairProgressPct(82 + (((index + 1) / quarterDefinitions.length) * 10))
+        const algorithmId = await saveBestPairTemporality({
+          name: quarterDefinition.name,
+          dataset: selectedDataset,
+          baseParams,
+          result: payload,
+        })
+        savedAlgorithmIds.push(algorithmId)
+      }
+
+      setBestPairProgressPct(96)
+      setSidebarTab('saved')
+      await loadInitialState({
+        assetKey: selectedAssetKey,
+        algorithmId: selectedAlgorithmId,
+        datasetId: selectedDatasetId,
+        jobId: selectedJobId,
+      })
+      await onAlgorithmSaved?.()
+      setBestPairProgressPct(100)
+      pushToast('Se guardaron MEJOR PAR 1Q, 2Q, 3Q y 4Q en temporalidades.', 'success')
+      return null
+    } catch (resolveError) {
+      pushToast(`No se pudo resolver el mejor par: ${resolveError.message}`, 'error')
+      throw resolveError
+    } finally {
+      setResolvingBestPair(false)
+      setTimeout(() => setBestPairProgressPct(0), 250)
+    }
+  }
+
+  async function saveBestPairTemporality({ name, dataset, baseParams, result }) {
+    const payload = buildBestPairTemporalityPayload({ name, dataset, baseParams, result })
+    const existing = savedTemporalities.find((item) => String(item.name || '').trim().toUpperCase() === name.toUpperCase())
+    const algorithm = existing
+      ? await updateCustomAlgorithm(existing.id, payload)
+      : await createCustomAlgorithm(payload)
+    const algorithmId = String(algorithm?.id || algorithm?.slug || existing?.id || '').trim()
+    if (!algorithmId) {
+      throw new Error(`No se pudo obtener el identificador de ${name}`)
+    }
+
+    const job = await createBacktestJob({
+      algorithm_id: algorithmId,
+      dataset_id: dataset.id,
+      parameters: buildBestPairJobParameters(result),
+    })
+    setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
+    return algorithmId
+  }
+
+  return (
+    <section className="panel backtesting-panel">
+      {error ? <p className="runtime-error is-visible">{error}</p> : null}
+
+      <div className={`backtesting-layout ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
+        <div className="backtesting-main-column">
+          <section className="strategy-report-panel backtesting-selection-panel backtesting-command-panel">
+            <div className="backtesting-command-grid">
+              <div className="backtesting-command-main">
+                <div className="backtesting-command-copyblock">
+                  <p className="section-kicker">Seasonals / control deck</p>
+                  <div className="backtesting-command-title-row">
+                    <h2>{selectedAlgorithm?.name || selectedAssetOption?.symbol ? `${selectedAlgorithm?.name || selectedAssetOption?.symbol} dashboard` : 'Seasonals dashboard'}</h2>
+                    {selectedJob ? <span className={`badge ${resolveJobTone(selectedJob.status)}`}>{selectedJob.status}</span> : previewSegments ? <span className="badge neutral">preview</span> : <span className="badge neutral">idle</span>}
+                  </div>
+                  <p className="backtesting-command-description">{dashboardSummary}</p>
+                </div>
+
+                <div className="backtesting-command-meta">
+                  <MetaPill label="Activo" value={selectedAlgorithm?.symbol || selectedDataset?.symbol || '--'} />
+                  <MetaPill label="Temporalidad" value={selectedAlgorithm?.name || 'Preview manual'} />
+                  <MetaPill label="Mercado" value={selectedDataset?.market || selectedAssetOption?.market || '--'} />
+                  <MetaPill label="Ligado" value={lockedDatasetId ? 'Si' : 'No'} tone={lockedDatasetId ? 'success' : 'neutral'} />
+                </div>
+              </div>
+
+              <div className="backtesting-command-side">
+                <div className="backtesting-command-toolbar">
+                  <label className="chart-control select-control backtesting-header-select backtesting-command-search">
+                    <span>Activo</span>
+                    <div className={`asset-search-combobox ${assetSearchOpen ? 'is-open' : ''}`}>
+                      <div className="asset-search-field-shell">
+                        <span className="asset-search-icon" aria-hidden="true"><SearchGlyph /></span>
+                        <input
+                          type="text"
+                          value={assetSearchQuery}
+                          onFocus={() => setAssetSearchOpen(true)}
+                          onBlur={() => window.setTimeout(() => setAssetSearchOpen(false), 120)}
+                          onChange={(event) => {
+                            setAssetSearchQuery(event.target.value)
+                            setAssetSearchOpen(true)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' && filteredAssetOptions.length) {
+                              event.preventDefault()
+                              handleAssetSearchSelect(filteredAssetOptions[0].key)
+                            }
+                            if (event.key === 'Escape') {
+                              setAssetSearchOpen(false)
+                              setAssetSearchQuery(selectedAssetOption?.label || '')
+                            }
+                          }}
+                          placeholder="Buscar activo"
+                          disabled={catalogLoading || !assetOptions.length}
+                          aria-label="Buscar activo"
+                          autoComplete="off"
+                        />
+                      </div>
+
+                      {assetSearchOpen ? (
+                        <div className="asset-search-results" role="listbox" aria-label="Resultados de activos">
+                          {filteredAssetOptions.slice(0, 8).map((asset) => (
+                            <button
+                              key={asset.key}
+                              type="button"
+                              className={`asset-search-option ${asset.key === selectedAssetKey ? 'active' : ''}`}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => handleAssetSearchSelect(asset.key)}
+                            >
+                              <strong>{asset.symbol}</strong>
+                              <span>{asset.market}{asset.assetClass ? ` · ${asset.assetClass}` : ''}</span>
+                            </button>
+                          ))}
+                          {!filteredAssetOptions.length ? <p className="asset-search-empty">No hay activos para esa busqueda.</p> : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </label>
+
+                  <button
+                    className="icon-button backtesting-command-refresh"
+                    type="button"
+                    onClick={() => loadInitialState({
+                      assetKey: selectedAssetKey,
+                      algorithmId: selectedAlgorithmId,
+                      datasetId: selectedDatasetId,
+                      jobId: selectedJobId,
+                    })}
+                    aria-label="Actualizar seasonals"
+                  >
+                    <RefreshGlyph />
+                  </button>
+                </div>
+
+                <div className="backtesting-command-stats" aria-label="Metricas rapidas de seasonals">
+                  {seasonalsDashboardStats.map((item) => (
+                    <DashboardTelemetry key={item.label} label={item.label} value={item.value} tone={item.tone} />
+                  ))}
+                </div>
+
+                {(catalogLoading || jobsLoading) ? <span className="badge neutral backtesting-command-loading">Cargando catalogo</span> : null}
+              </div>
+            </div>
+          </section>
+
+          <section className="strategy-report-panel backtest-result-panel">
+            <div className="panel-header compact">
+              <div className="panel-header-title-with-action">
+                <h2>Radar estacional</h2>
+                <button
+                  className="ghost-button compact-action-button"
+                  type="button"
+                  onClick={() => {
+                    setDraftingManualTemporality(true)
+                    setManualSelectionRequestId((current) => current + 1)
+                  }}
+                >
+                  Nuevo
+                </button>
+                <button
+                  className="primary-button compact-action-button"
+                  type="button"
+                  onClick={handleOpenSaveModal}
+                  disabled={!manualSelectionPeriod || !selectedDataset || savingManualTemporality}
+                >
+                  Guardar
+                </button>
+                <button
+                  className={`${selectedAlgorithm?.enabled ? 'ghost-button' : 'primary-button'} compact-action-button`}
+                  type="button"
+                  onClick={handleToggleAlerts}
+                  disabled={!selectedAlgorithm?.id || togglingAlerts}
+                >
+                  {togglingAlerts ? 'Actualizando...' : selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
+                </button>
+              </div>
+              {selectedJob ? <span className={`badge ${resolveJobTone(selectedJob.status)}`}>{selectedJob.status}</span> : previewSegments ? <span className="badge neutral">preview</span> : null}
+            </div>
+
+            {selectedJob ? (
+              <>
+                <div className="progress-track" aria-hidden="true">
+                  <div className="progress-bar" style={{ width: `${Math.max(0, Math.min(100, Number(selectedJob.progress_pct || 0)))}%` }} />
+                </div>
+                {selectedJob.status !== 'completed' ? <p className="progress-copy">{selectedJob.progress_message || 'Sin actividad registrada.'}</p> : null}
+                {selectedJob.error ? <p className="runtime-error is-visible">{selectedJob.error}</p> : null}
+
+                {selectedJob.result?.best_result ? (
+                  <>
+                    {selectedJobSegments ? (
+                      <BacktestVisualization
+                        segments={selectedJobSegments}
+                        defaultSegment={selectedJob.result.best_result.test_visualization ? 'test' : 'full'}
+                        seasonalVisualization={activeSeasonalVisualization}
+                        layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
+                        manualSelectionRequestId={manualSelectionRequestId}
+                        onManualPeriodChange={setManualSelectionPeriod}
+                        onDisplayedTradesChange={handleDisplayedTradesChange}
+                        onBestPairRequest={handleResolveBestPair}
+                        bestPairLoading={resolvingBestPair}
+                        bestPairProgressPct={bestPairProgressPct}
+                      />
+                    ) : null}
+
+                    <div className="form-actions">
+                      <button className="primary-button" type="button" onClick={handlePromote} disabled={!canPromote || promoting}>
+                        {promoting ? 'Guardando...' : 'Guardar para alertas'}
+                      </button>
+                      {selectedJob.created_algorithm_slug ? <span className="badge success">Guardado como {selectedJob.created_algorithm_slug}</span> : null}
+                      {selectedJob.dataset?.asset_class !== 'crypto' ? <span className="badge neutral">Solo crypto puede ir al runtime actual</span> : null}
+                    </div>
+
+                    <TopResultsTable rows={selectedJob.result.top_results || []} />
+                  </>
+                ) : (
+                  <p className="empty-copy">Selecciona un job terminado para ver sus metricas.</p>
+                )}
+              </>
+            ) : previewLoading ? (
+              <p className="empty-copy">Cargando grafico base del activo seleccionado...</p>
+            ) : previewSegments ? (
+              <>
+                <BacktestVisualization
+                  segments={previewSegments}
+                  defaultSegment="full"
+                  seasonalVisualization={null}
+                  layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
+                  manualSelectionRequestId={manualSelectionRequestId}
+                  onManualPeriodChange={setManualSelectionPeriod}
+                  onDisplayedTradesChange={handleDisplayedTradesChange}
+                  onBestPairRequest={handleResolveBestPair}
+                  bestPairLoading={resolvingBestPair}
+                  bestPairProgressPct={bestPairProgressPct}
+                />
+                <div className="form-actions">
+                  <span className="badge info">No hay temporalidades guardadas para este activo todavia. Puedes crear una desde este grafico.</span>
+                </div>
+              </>
+            ) : (
+              <p className="empty-copy">No hay un job seleccionado.</p>
+            )}
+          </section>
+        </div>
+
+        <div className="backtesting-sidebar-rail">
+          <button
+            type="button"
+            className="backtesting-sidebar-toggle"
+            onClick={() => setSidebarCollapsed((current) => !current)}
+            aria-label={sidebarCollapsed ? 'Abrir panel lateral' : 'Ocultar panel lateral'}
+            title={sidebarCollapsed ? 'Abrir panel lateral' : 'Ocultar panel lateral'}
+          >
+            <span aria-hidden="true">{sidebarCollapsed ? '<' : '>'}</span>
+          </button>
+        </div>
+
+        <aside className={`backtesting-sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
+          <section className="strategy-report-panel backtesting-side-panel">
+            <div className="panel-header compact">
+              <h2>{sidebarTab === 'saved' ? 'Temporalidades' : sidebarTab === 'config' ? 'Config' : 'Historial'}</h2>
+              <div className="view-switch seasonals-sidebar-tabs" role="tablist" aria-label="Panel de seasonals">
+                <button className={`view-switch-button ${sidebarTab === 'saved' ? 'active' : ''}`} type="button" onClick={() => setSidebarTab('saved')}>
+                  TEMP
+                </button>
+                <button className={`view-switch-button ${sidebarTab === 'config' ? 'active' : ''}`} type="button" onClick={() => setSidebarTab('config')}>
+                  CONF
+                </button>
+                <button className={`view-switch-button ${sidebarTab === 'history' ? 'active' : ''}`} type="button" onClick={() => setSidebarTab('history')}>
+                  HIST
+                </button>
+              </div>
+            </div>
+
+            {sidebarTab === 'saved' ? (
+              <div className="backtesting-side-scroll saved-temporalities-scroll">
+                <div className="saved-temporalities-list">
+                  {savedTemporalities.map((algorithm) => (
+                    <div
+                      key={algorithm.id}
+                      className={`saved-temporality-item ${selectedAlgorithmId === algorithm.id && !draftingManualTemporality ? 'active' : ''}`}
+                      onClick={() => {
+                        setDraftingManualTemporality(false)
+                        setSelectedAlgorithmId(algorithm.id)
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setDraftingManualTemporality(false)
+                          setSelectedAlgorithmId(algorithm.id)
+                        }
+                      }}
+                      role="button"
+                      tabIndex={0}
+                    >
+                      <div className="saved-temporality-item-head">
+                        <strong>{algorithm.name}</strong>
+                        <div className="saved-temporality-item-actions">
+                          <span className={`saved-temporality-status ${algorithm.enabled ? 'is-enabled' : 'is-disabled'}`}>
+                            {algorithm.enabled ? 'Activa' : 'Inactiva'}
+                          </span>
+                          <button
+                            type="button"
+                            className="saved-temporality-delete"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              handleDeleteTemporality(algorithm)
+                            }}
+                            disabled={deletingTemporalityId === algorithm.id}
+                            aria-label={`Eliminar ${algorithm.name}`}
+                            title="Eliminar temporalidad"
+                          >
+                            {deletingTemporalityId === algorithm.id ? '...' : 'X'}
+                          </button>
+                        </div>
+                      </div>
+                      <span>{algorithm.symbol} · {algorithm.market} · {algorithm.timeframe || 'ligada'}</span>
+                      {selectedAlgorithmId === algorithm.id && !draftingManualTemporality ? (
+                        <MiniTradeReturnsPreview trades={displayedTradesPreview.length ? displayedTradesPreview : resolveJobTradePreview(selectedJob)} />
+                      ) : null}
+                    </div>
+                  ))}
+                  {!savedTemporalities.length ? <p className="empty-copy">No hay temporalidades guardadas para este activo.</p> : null}
+                </div>
+              </div>
+            ) : sidebarTab === 'config' ? (
+              <>
+                <section className="backtesting-control-shell">
+                  {!selectedAlgorithmId ? (
+                    <section className="backtesting-preview-builder">
+                      <div className="panel-header compact">
+                        <h2>Setup rapido</h2>
+                      </div>
+
+                      <div className="backtesting-preview-grid">
+                        <article className="backtesting-preview-card">
+                          <strong>Entrada</strong>
+                          <div className="backtesting-monthday-grid">
+                            <label className="chart-control compact-control">
+                              <span>Desde mes</span>
+                              <input type="number" min="1" max="12" value={previewConfig.entryStartMonth} onChange={(event) => updatePreviewConfig('entryStartMonth', event.target.value)} placeholder="4" />
+                            </label>
+                            <label className="chart-control compact-control">
+                              <span>Desde dia</span>
+                              <input type="number" min="1" max="31" value={previewConfig.entryStartDay} onChange={(event) => updatePreviewConfig('entryStartDay', event.target.value)} placeholder="1" />
+                            </label>
+                            <label className="chart-control compact-control">
+                              <span>Hasta mes</span>
+                              <input type="number" min="1" max="12" value={previewConfig.entryEndMonth} onChange={(event) => updatePreviewConfig('entryEndMonth', event.target.value)} placeholder="6" />
+                            </label>
+                            <label className="chart-control compact-control">
+                              <span>Hasta dia</span>
+                              <input type="number" min="1" max="31" value={previewConfig.entryEndDay} onChange={(event) => updatePreviewConfig('entryEndDay', event.target.value)} placeholder="30" />
+                            </label>
+                          </div>
+                        </article>
+
+                        <article className="backtesting-preview-card">
+                          <strong>Take profit</strong>
+                          <div className="backtesting-preview-card-body">
+                            <label className="chart-control compact-control select-control">
+                              <span>Tipo</span>
+                              <select value={previewConfig.takeProfitType} onChange={(event) => updatePreviewConfig('takeProfitType', event.target.value)}>
+                                <option value="none">Sin usar</option>
+                                <option value="bars">Numero de velas</option>
+                                <option value="price_pct">Porcentaje del precio</option>
+                                <option value="date">Fecha</option>
+                              </select>
+                            </label>
+                            {previewConfig.takeProfitType === 'date' ? (
+                              <div className="backtesting-monthday-grid">
+                                <label className="chart-control compact-control">
+                                  <span>Desde mes</span>
+                                  <input type="number" min="1" max="12" value={previewConfig.takeProfitStartMonth} onChange={(event) => updatePreviewConfig('takeProfitStartMonth', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Desde dia</span>
+                                  <input type="number" min="1" max="31" value={previewConfig.takeProfitStartDay} onChange={(event) => updatePreviewConfig('takeProfitStartDay', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Hasta mes</span>
+                                  <input type="number" min="1" max="12" value={previewConfig.takeProfitEndMonth} onChange={(event) => updatePreviewConfig('takeProfitEndMonth', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Hasta dia</span>
+                                  <input type="number" min="1" max="31" value={previewConfig.takeProfitEndDay} onChange={(event) => updatePreviewConfig('takeProfitEndDay', event.target.value)} />
+                                </label>
+                              </div>
+                            ) : previewConfig.takeProfitType !== 'none' ? (
+                              <label className="chart-control compact-control">
+                                <span>{previewConfig.takeProfitType === 'bars' ? 'Velas' : 'Porcentaje'}</span>
+                                <input type="number" min="0" step={previewConfig.takeProfitType === 'price_pct' ? '0.1' : '1'} value={previewConfig.takeProfitValue} onChange={(event) => updatePreviewConfig('takeProfitValue', event.target.value)} />
+                              </label>
+                            ) : null}
+                          </div>
+                        </article>
+
+                        <article className="backtesting-preview-card">
+                          <strong>Stop loss</strong>
+                          <div className="backtesting-preview-card-body">
+                            <label className="chart-control compact-control select-control">
+                              <span>Tipo</span>
+                              <select value={previewConfig.stopLossType} onChange={(event) => updatePreviewConfig('stopLossType', event.target.value)}>
+                                <option value="none">Sin usar</option>
+                                <option value="bars">Numero de velas</option>
+                                <option value="price_pct">Porcentaje del precio</option>
+                                <option value="date">Fecha</option>
+                              </select>
+                            </label>
+                            {previewConfig.stopLossType === 'date' ? (
+                              <div className="backtesting-monthday-grid">
+                                <label className="chart-control compact-control">
+                                  <span>Desde mes</span>
+                                  <input type="number" min="1" max="12" value={previewConfig.stopLossStartMonth} onChange={(event) => updatePreviewConfig('stopLossStartMonth', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Desde dia</span>
+                                  <input type="number" min="1" max="31" value={previewConfig.stopLossStartDay} onChange={(event) => updatePreviewConfig('stopLossStartDay', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Hasta mes</span>
+                                  <input type="number" min="1" max="12" value={previewConfig.stopLossEndMonth} onChange={(event) => updatePreviewConfig('stopLossEndMonth', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Hasta dia</span>
+                                  <input type="number" min="1" max="31" value={previewConfig.stopLossEndDay} onChange={(event) => updatePreviewConfig('stopLossEndDay', event.target.value)} />
+                                </label>
+                              </div>
+                            ) : previewConfig.stopLossType !== 'none' ? (
+                              <label className="chart-control compact-control">
+                                <span>{previewConfig.stopLossType === 'bars' ? 'Velas' : 'Porcentaje'}</span>
+                                <input type="number" min="0" step={previewConfig.stopLossType === 'price_pct' ? '0.1' : '1'} value={previewConfig.stopLossValue} onChange={(event) => updatePreviewConfig('stopLossValue', event.target.value)} />
+                              </label>
+                            ) : null}
+                          </div>
+                        </article>
+                      </div>
+                    </section>
+                  ) : null}
+
+                  <div className="backtesting-control-grid compact-sidebar-control-grid">
+                    <label className="chart-control select-control">
+                      <span>Activo</span>
+                      <select
+                        value={selectedDatasetId}
+                        onChange={(event) => setSelectedDatasetId(event.target.value)}
+                        disabled={Boolean(lockedDatasetId) || catalogLoading || !datasetOptions.length}
+                      >
+                        {datasetOptions.map((dataset) => (
+                          <option key={dataset.id} value={dataset.id}>
+                            {dataset.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="backtesting-submit-slot full-width">
+                      <button className="primary-button backtesting-submit-button" type="button" onClick={handleCreateJob} disabled={submitting || (selectedAlgorithmId ? estimatedCombinations > catalog.max_combinations || !selectedDatasetId : !canLaunchPreviewBacktest)}>
+                        {submitting ? 'Creando job...' : 'Lanzar backtest'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="backtesting-meta-strip">
+                    <MetaPill label="Combinaciones" value={String(estimatedCombinations || 0)} tone={estimatedCombinations > catalog.max_combinations ? 'danger' : 'info'} />
+                    <MetaPill label="Limite" value={String(catalog.max_combinations || '--')} />
+                  </div>
+
+                  <div className="form-actions backtesting-launch-row">
+                    {selectedAlgorithmId
+                      ? (lockedDatasetId ? <span className="badge info">El activo queda bloqueado porque esta seasonal ya esta ligada a un solo dataset.</span> : <span className="badge info">Selecciona el dataset historico sobre el que quieres correr la seasonal.</span>)
+                      : <span className="badge info">Configura una entrada MM-DD y, si quieres, agrega take profit o stop loss antes de lanzar el backtest.</span>}
+                    {estimatedCombinations > catalog.max_combinations ? <span className="badge danger">Reduce combinaciones para continuar</span> : null}
+                  </div>
+                </section>
+
+                {selectedAlgorithmId && parameterGroups.booleanParameters.length ? (
+                  <section className="backtesting-bool-section">
+                    <div className="panel-header compact">
+                      <h2>Switches</h2>
+                    </div>
+                    <div className="backtesting-bool-grid">
+                      {parameterGroups.booleanParameters.map((parameter) => {
+                        const config = parameterConfig[parameter.name] || buildParameterConfig(parameter)
+                        const resolvedValue = resolveDisplayedParameterValue(parameter, config, bestReferenceParameters)
+                        return (
+                          <article key={parameter.name} className="backtesting-bool-chip">
+                            <div className="backtesting-bool-head">
+                              <div className="backtesting-title-line">
+                                <span>{parameter.label}</span>
+                                <HelpTip parameter={parameter} />
+                              </div>
+                              <div className="view-switch compact-view-switch" role="tablist" aria-label={`Modo para ${parameter.label}`}>
+                                <button
+                                  className={`view-switch-button ${config.mode === 'best' ? 'active' : ''}`}
+                                  type="button"
+                                  onClick={() => updateParameterMode(parameter.name, 'best')}
+                                  title="Usar el valor del mejor set por profit"
+                                >
+                                  ★
+                                </button>
+                                <button
+                                  className={`view-switch-button ${config.mode === 'fixed' ? 'active' : ''}`}
+                                  type="button"
+                                  onClick={() => updateParameterMode(parameter.name, 'fixed')}
+                                >
+                                  Fijo
+                                </button>
+                                <button className="view-switch-button is-disabled" type="button" disabled title="Rango no aplica a parametros booleanos">
+                                  Rango
+                                </button>
+                              </div>
+                            </div>
+
+                            {config.mode === 'fixed' ? (
+                              <label className="checkbox-row compact-checkbox-row">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(config.value)}
+                                  onChange={(event) => updateParameterValue(parameter.name, 'value', event.target.checked)}
+                                />
+                                <span>Usar valor {config.value ? 'true' : 'false'}</span>
+                              </label>
+                            ) : (
+                              <div className="backtesting-star-value">
+                                <span>Valor estrella</span>
+                                <strong>{resolvedValue ? 'true' : 'false'}</strong>
+                              </div>
+                            )}
+                          </article>
+                        )
+                      })}
+                    </div>
+                  </section>
+                ) : null}
+
+                {selectedAlgorithmId ? parameterGroups.numericGroups.map((group) => (
+                  <details key={group.id} className="backtesting-group" open>
+                    <summary className="backtesting-group-summary">
+                      <div>
+                        <h2>{group.title}</h2>
+                      </div>
+                      <span className="badge neutral">{group.parameters.length} parametros</span>
+                    </summary>
+
+                    <div className="backtesting-parameters-grid compact-parameters-grid sidebar-parameters-grid">
+                      {group.parameters.map((parameter) => {
+                        const config = parameterConfig[parameter.name] || buildParameterConfig(parameter)
+                        return (
+                          <article key={parameter.name} className="backtesting-parameter-card compact-parameter-card">
+                            <div className="backtesting-parameter-header compact-parameter-header">
+                              <div>
+                                <div className="backtesting-title-line">
+                                  <strong>{parameter.label}</strong>
+                                  <HelpTip parameter={parameter} />
+                                </div>
+                                <p>{parameter.name}</p>
+                              </div>
+                              <div className="view-switch compact-view-switch" role="tablist" aria-label={`Modo para ${parameter.label}`}>
+                                <button
+                                  className={`view-switch-button ${config.mode === 'best' ? 'active' : ''}`}
+                                  type="button"
+                                  onClick={() => updateParameterMode(parameter.name, 'best')}
+                                  title="Usar el valor del mejor set por profit"
+                                >
+                                  ★
+                                </button>
+                                <button
+                                  className={`view-switch-button ${config.mode === 'fixed' ? 'active' : ''}`}
+                                  type="button"
+                                  onClick={() => updateParameterMode(parameter.name, 'fixed')}
+                                >
+                                  Fijo
+                                </button>
+                                <button
+                                  className={`view-switch-button ${config.mode === 'range' ? 'active' : ''}`}
+                                  type="button"
+                                  onClick={() => updateParameterMode(parameter.name, 'range')}
+                                >
+                                  Rango
+                                </button>
+                              </div>
+                            </div>
+
+                            {config.mode === 'best' ? (
+                              <div className="backtesting-star-value">
+                                <span>Valor estrella</span>
+                                <strong>{formatReferenceValue(resolveDisplayedParameterValue(parameter, config, bestReferenceParameters))}</strong>
+                                <small>{bestReferenceJob ? `Desde ${bestReferenceJob.dataset?.symbol} · ${Math.round(bestReferenceJob.result?.best_result?.test_metrics?.net_profit_pct ?? bestReferenceJob.result?.best_result?.metrics?.net_profit_pct ?? 0)}%` : 'Sin referencia previa, se usa el default'}</small>
+                              </div>
+                            ) : config.mode === 'range' ? (
+                              <div className="backtesting-range-grid compact-range-grid">
+                                <label className="chart-control compact-control">
+                                  <span>Inicio</span>
+                                  <input type="number" step={parameter.step} min={parameter.min} max={parameter.max} value={config.start} onChange={(event) => updateParameterValue(parameter.name, 'start', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Fin</span>
+                                  <input type="number" step={parameter.step} min={parameter.min} max={parameter.max} value={config.end} onChange={(event) => updateParameterValue(parameter.name, 'end', event.target.value)} />
+                                </label>
+                                <label className="chart-control compact-control">
+                                  <span>Paso</span>
+                                  <input type="number" step={parameter.step} min={parameter.step} value={config.step} onChange={(event) => updateParameterValue(parameter.name, 'step', event.target.value)} />
+                                </label>
+                              </div>
+                            ) : (
+                              <label className="chart-control compact-control">
+                                <span>Valor</span>
+                                <input type="number" step={parameter.step} min={parameter.min} max={parameter.max} value={config.value} onChange={(event) => updateParameterValue(parameter.name, 'value', event.target.value)} />
+                              </label>
+                            )}
+                          </article>
+                        )
+                      })}
+                    </div>
+                  </details>
+                )) : null}
+              </>
+            ) : (
+              <>
+                <label className="checkbox-row compact-checkbox-row backtesting-jobs-filter">
+                  <input type="checkbox" checked={onlySelectedAssetJobs} onChange={(event) => setOnlySelectedAssetJobs(event.target.checked)} />
+                  <span>Solo activo seleccionado</span>
+                </label>
+
+                <div className="job-list-meta">
+                  <span className="badge info">Mostrando {visibleJobs.length}</span>
+                  {onlySelectedAssetJobs ? <span className="badge neutral">Filtro: {selectedDataset?.symbol || '--'}</span> : null}
+                </div>
+
+                <div className="job-list-scroll backtesting-side-scroll">
+                  <div className="job-list">
+                    {visibleJobs.map((job) => (
+                      <article key={job.id} className={`job-list-item ${selectedJobId === job.id ? 'active' : ''}`}>
+                        <button type="button" className="job-list-main" onClick={() => setSelectedJobId(job.id)}>
+                          <div className="signal-row">
+                            <strong>{job.algorithm_id}</strong>
+                          </div>
+                          <p>{job.dataset?.symbol} · {job.dataset?.timeframe}</p>
+                          <small>{Math.round(job.progress_pct || 0)}% · {job.progress_message || 'Sin estado'}</small>
+                        </button>
+                        <div className="job-item-actions">
+                          <span className={`badge ${resolveJobTone(job.status)}`}>{job.status}</span>
+                          {isJobDeletable(job.status) ? (
+                            <button
+                              type="button"
+                              className="job-delete-button"
+                              onClick={() => handleDeleteJob(job.id)}
+                              disabled={deletingJobId === job.id}
+                              aria-label={`Eliminar job ${job.id}`}
+                              title="Eliminar ejecucion"
+                            >
+                              {deletingJobId === job.id ? '…' : 'X'}
+                            </button>
+                          ) : null}
+                        </div>
+                      </article>
+                    ))}
+                    {!visibleJobs.length ? <p className="empty-copy">No hay ejecuciones para el filtro actual.</p> : null}
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        </aside>
+      </div>
+
+      {saveModalOpen ? (
+        <div className="seasonal-save-modal-backdrop" role="presentation" onClick={handleCloseSaveModal}>
+          <div className="seasonal-save-modal" role="dialog" aria-modal="true" aria-labelledby="seasonal-save-modal-title" onClick={(event) => event.stopPropagation()}>
+            <form className="seasonal-save-form" onSubmit={handleSaveManualTemporality}>
+              <div className="seasonal-save-modal-header">
+                <div>
+                  <p className="section-kicker">Nueva temporalidad</p>
+                  <h2 id="seasonal-save-modal-title">Guardar seleccion manual</h2>
+                </div>
+                <button className="icon-button seasonal-save-close" type="button" onClick={handleCloseSaveModal} aria-label="Cerrar modal de guardado">
+                  X
+                </button>
+              </div>
+
+              <div className="seasonal-save-period-pill">
+                <strong>{selectedDataset?.symbol || '--'}</strong>
+                <span>{formatMonthDayLabel(manualSelectionPeriod?.start)} a {formatMonthDayLabel(manualSelectionPeriod?.end)}</span>
+              </div>
+
+              <label className="chart-control seasonal-save-name-control">
+                <span>Nombre</span>
+                <input
+                  type="text"
+                  value={manualTemporalityName}
+                  onChange={(event) => setManualTemporalityName(event.target.value)}
+                  placeholder="Ej. HAS Q2 LONG"
+                  autoFocus
+                />
+              </label>
+
+              <div className="form-actions seasonal-save-actions">
+                <button className="ghost-button" type="button" onClick={handleCloseSaveModal} disabled={savingManualTemporality}>
+                  Cancelar
+                </button>
+                <button className="primary-button" type="submit" disabled={savingManualTemporality || !manualTemporalityName.trim()}>
+                  {savingManualTemporality ? 'Guardando...' : 'Guardar temporalidad'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+function resolveJobTone(status) {
+  if (status === 'completed') {
+    return 'success'
+  }
+  if (status === 'failed') {
+    return 'danger'
+  }
+  if (status === 'running') {
+    return 'info'
+  }
+  return 'neutral'
+}
+
+function buildManualTemporalityPayload({ name, dataset, period }) {
+  const startMonthDay = toMonthDayToken(period?.start)
+  return {
+    name,
+    description: `Temporalidad manual ${formatMonthDayLabel(period?.start)} a ${formatMonthDayLabel(period?.end)} sobre ${dataset.symbol} ${dataset.timeframe}.`,
+    dataset_id: dataset.id,
+    params: {
+      use_longs: true,
+      use_shorts: false,
+      enable_weekday_filter: false,
+      allowed_weekdays: [0, 1, 2, 3, 4],
+      enable_date_range: false,
+      date_range_mode: 'day_month',
+      start_day: '',
+      start_month: '',
+      start_year: '',
+      end_day: '',
+      end_month: '',
+      end_year: '',
+      enable_calendar_dates: true,
+      allowed_calendar_dates: startMonthDay ? [startMonthDay] : [],
+      take_profit_type: 'date',
+      take_profit_value: 0,
+      take_profit_start_day: Number(period?.end?.day || 0),
+      take_profit_start_month: Number(period?.end?.month || 0),
+      take_profit_end_day: Number(period?.end?.day || 0),
+      take_profit_end_month: Number(period?.end?.month || 0),
+      stop_loss_type: 'none',
+      stop_loss_value: 0,
+      stop_loss_start_day: '',
+      stop_loss_start_month: '',
+      stop_loss_end_day: '',
+      stop_loss_end_month: '',
+      parameter_modes: {},
+      parameter_ranges: {},
+    },
+  }
+}
+
+function buildInitialPreviewConfig() {
+  return {
+    entryStartMonth: '',
+    entryStartDay: '',
+    entryEndMonth: '',
+    entryEndDay: '',
+    takeProfitType: 'none',
+    takeProfitValue: '',
+    takeProfitStartMonth: '',
+    takeProfitStartDay: '',
+    takeProfitEndMonth: '',
+    takeProfitEndDay: '',
+    stopLossType: 'none',
+    stopLossValue: '',
+    stopLossStartMonth: '',
+    stopLossStartDay: '',
+    stopLossEndMonth: '',
+    stopLossEndDay: '',
+  }
+}
+
+function isPreviewConfigValid(config) {
+  return hasMonthDayValues(config.entryStartMonth, config.entryStartDay) && hasMonthDayValues(config.entryEndMonth, config.entryEndDay)
+}
+
+function hasMonthDayValues(month, day) {
+  const numericMonth = Number(month)
+  const numericDay = Number(day)
+  return Number.isInteger(numericMonth) && numericMonth >= 1 && numericMonth <= 12 && Number.isInteger(numericDay) && numericDay >= 1 && numericDay <= 31
+}
+
+function buildPreviewTemporalityPayload({ dataset, config }) {
+  const entryStartLabel = `${String(config.entryStartMonth).padStart(2, '0')}-${String(config.entryStartDay).padStart(2, '0')}`
+  const entryEndLabel = `${String(config.entryEndMonth).padStart(2, '0')}-${String(config.entryEndDay).padStart(2, '0')}`
+  return {
+    name: `${dataset.symbol} ${entryStartLabel} a ${entryEndLabel}`,
+    description: `Temporalidad rapida ${entryStartLabel} a ${entryEndLabel} sobre ${dataset.symbol} ${dataset.timeframe}.`,
+    dataset_id: dataset.id,
+    params: {
+      use_longs: true,
+      use_shorts: false,
+      enable_weekday_filter: false,
+      allowed_weekdays: [0, 1, 2, 3, 4],
+      enable_date_range: false,
+      date_range_mode: 'day_month',
+      start_day: '',
+      start_month: '',
+      start_year: '',
+      end_day: '',
+      end_month: '',
+      end_year: '',
+      enable_calendar_dates: true,
+      allowed_calendar_dates: [entryStartLabel],
+      take_profit_type: config.takeProfitType,
+      take_profit_value: config.takeProfitType === 'bars' || config.takeProfitType === 'price_pct' ? Number(config.takeProfitValue || 0) : 0,
+      take_profit_start_day: config.takeProfitType === 'date' ? Number(config.takeProfitStartDay || config.takeProfitEndDay) : '',
+      take_profit_start_month: config.takeProfitType === 'date' ? Number(config.takeProfitStartMonth || config.takeProfitEndMonth) : '',
+      take_profit_end_day: config.takeProfitType === 'date' ? Number(config.takeProfitStartDay || config.takeProfitEndDay) : '',
+      take_profit_end_month: config.takeProfitType === 'date' ? Number(config.takeProfitStartMonth || config.takeProfitEndMonth) : '',
+      stop_loss_type: config.stopLossType,
+      stop_loss_value: config.stopLossType === 'bars' || config.stopLossType === 'price_pct' ? Number(config.stopLossValue || 0) : 0,
+      stop_loss_start_day: config.stopLossType === 'date' ? Number(config.stopLossStartDay || config.stopLossEndDay) : '',
+      stop_loss_start_month: config.stopLossType === 'date' ? Number(config.stopLossStartMonth || config.stopLossEndMonth) : '',
+      stop_loss_end_day: config.stopLossType === 'date' ? Number(config.stopLossStartDay || config.stopLossEndDay) : '',
+      stop_loss_end_month: config.stopLossType === 'date' ? Number(config.stopLossStartMonth || config.stopLossEndMonth) : '',
+      parameter_modes: {},
+      parameter_ranges: {},
+    },
+  }
+}
+
+function buildBestPairTemporalityPayload({ name, dataset, baseParams, result }) {
+  const nextParams = {
+    ...baseParams,
+    dataset_id: dataset.id,
+    parameter_modes: {},
+    parameter_ranges: {},
+    enable_calendar_dates: true,
+    allowed_calendar_dates: [toMonthDayToken(result?.period?.start)].filter(Boolean),
+    take_profit_type: 'date',
+    take_profit_start_month: Number(result?.period?.end?.month || 0),
+    take_profit_start_day: Number(result?.period?.end?.day || 0),
+    take_profit_end_month: Number(result?.period?.end?.month || 0),
+    take_profit_end_day: Number(result?.period?.end?.day || 0),
+  }
+
+  return {
+    name,
+    description: `${name} sobre ${dataset.symbol} ${dataset.timeframe}. Entrada ${formatMonthDayLabel(result?.period?.start)} y salida ${formatMonthDayLabel(result?.period?.end)}.`,
+    dataset_id: dataset.id,
+    params: nextParams,
+  }
+}
+
+function buildBestPairJobParameters(result) {
+  return {
+    entry_month: {
+      mode: 'fixed',
+      value: Number(result?.parameters?.entry_month || result?.period?.start?.month || 0),
+    },
+    entry_day: {
+      mode: 'fixed',
+      value: Number(result?.parameters?.entry_day || result?.period?.start?.day || 0),
+    },
+    take_profit_month: {
+      mode: 'fixed',
+      value: Number(result?.parameters?.take_profit_month || result?.period?.end?.month || 0),
+    },
+    take_profit_day: {
+      mode: 'fixed',
+      value: Number(result?.parameters?.take_profit_day || result?.period?.end?.day || 0),
+    },
+  }
+}
+
+function buildPreviewJobParameters(config) {
+  const parameters = {
+    entry_month: buildMonthDayParameterMode(config.entryStartMonth, config.entryEndMonth, 1, 12),
+    entry_day: buildMonthDayParameterMode(config.entryStartDay, config.entryEndDay, 1, 31),
+  }
+
+  if (config.takeProfitType === 'bars' || config.takeProfitType === 'price_pct') {
+    parameters.take_profit_value = { mode: 'fixed', value: Number(config.takeProfitValue || 0) }
+  }
+  if (config.takeProfitType === 'date') {
+    parameters.take_profit_month = buildMonthDayParameterMode(config.takeProfitStartMonth, config.takeProfitEndMonth, 1, 12)
+    parameters.take_profit_day = buildMonthDayParameterMode(config.takeProfitStartDay, config.takeProfitEndDay, 1, 31)
+  }
+  if (config.stopLossType === 'bars' || config.stopLossType === 'price_pct') {
+    parameters.stop_loss_value = { mode: 'fixed', value: Number(config.stopLossValue || 0) }
+  }
+  if (config.stopLossType === 'date') {
+    parameters.stop_loss_month = buildMonthDayParameterMode(config.stopLossStartMonth, config.stopLossEndMonth, 1, 12)
+    parameters.stop_loss_day = buildMonthDayParameterMode(config.stopLossStartDay, config.stopLossEndDay, 1, 31)
+  }
+
+  return parameters
+}
+
+function buildMonthDayParameterMode(startValue, endValue, fallbackMin, fallbackMax) {
+  const start = Number(startValue || fallbackMin)
+  const end = Number(endValue || start || fallbackMax)
+  if (start === end) {
+    return { mode: 'fixed', value: start }
+  }
+  return {
+    mode: 'range',
+    start: Math.min(start, end),
+    end: Math.max(start, end),
+    step: 1,
+  }
+}
+
+function expandMonthDayRange(value, deltaDays) {
+  const baseDate = toReferenceDate(value)
+  if (!baseDate) {
+    return {
+      start: { month: 1, day: 1 },
+      end: { month: 1, day: 1 },
+    }
+  }
+  return {
+    start: toMonthDay(addDays(baseDate, -deltaDays)),
+    end: toMonthDay(addDays(baseDate, deltaDays)),
+  }
+}
+
+function toReferenceDate(value) {
+  const month = Number(value?.month || 0)
+  const day = Number(value?.day || 0)
+  if (!Number.isInteger(month) || !Number.isInteger(day) || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null
+  }
+  const candidate = new Date(Date.UTC(2023, month - 1, day))
+  if (candidate.getUTCMonth() + 1 !== month || candidate.getUTCDate() !== day) {
+    return null
+  }
+  return candidate
+}
+
+function addDays(date, amount) {
+  const result = new Date(date.getTime())
+  result.setUTCDate(result.getUTCDate() + amount)
+  return result
+}
+
+function toMonthDay(date) {
+  return {
+    month: date.getUTCMonth() + 1,
+    day: date.getUTCDate(),
+  }
+}
+
+function buildManualJobParameters(period) {
+  return {
+    entry_month: {
+      mode: 'fixed',
+      value: Number(period?.start?.month || 0),
+    },
+    entry_day: {
+      mode: 'fixed',
+      value: Number(period?.start?.day || 0),
+    },
+  }
+}
+
+function buildManualTemporalityName(dataset, period) {
+  return `${dataset.symbol} ${toMonthDayToken(period?.start)} a ${toMonthDayToken(period?.end)}`
+}
+
+function toMonthDayToken(value) {
+  const month = Number(value?.month || 0)
+  const day = Number(value?.day || 0)
+  if (!month || !day) {
+    return ''
+  }
+  return `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function formatMonthDayLabel(value) {
+  const month = Number(value?.month || 0)
+  const day = Number(value?.day || 0)
+  if (!month || !day) {
+    return '--'
+  }
+  return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}`
+}
+
+function isJobDeletable(status) {
+  return status === 'completed' || status === 'failed'
+}
+
+function findBestReferenceJob(jobs, algorithmId, datasetId) {
+  return jobs
+    .filter((job) => job.algorithm_id === algorithmId && job.dataset?.id === datasetId && job.status === 'completed' && job.result?.best_result?.parameters)
+    .sort((left, right) => resolveJobProfit(right) - resolveJobProfit(left))[0] || null
+}
+
+function resolveJobProfit(job) {
+  return Number(job?.result?.best_result?.test_metrics?.net_profit_pct ?? job?.result?.best_result?.metrics?.net_profit_pct ?? 0)
+}
+
+function areTradeCollectionsEqual(currentTrades, nextTrades) {
+  const left = Array.isArray(currentTrades) ? currentTrades : []
+  const right = Array.isArray(nextTrades) ? nextTrades : []
+  if (left.length !== right.length) {
+    return false
+  }
+  for (let index = 0; index < left.length; index += 1) {
+    const current = left[index]
+    const next = right[index]
+    if (
+      current?.entry_timestamp !== next?.entry_timestamp
+      || current?.exit_timestamp !== next?.exit_timestamp
+      || Number(current?.return_pct) !== Number(next?.return_pct)
+      || Number(current?.net_pnl) !== Number(next?.net_pnl)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function MiniTradeReturnsPreview({ trades = [] }) {
+  if (!trades.length) {
+    return null
+  }
+
+  const rows = trades
+    .map((trade, index) => {
+      const returnPct = Number(trade?.return_pct)
+      if (!Number.isFinite(returnPct)) {
+        return null
+      }
+      return {
+        id: `${trade?.entry_timestamp || 'entry'}-${trade?.exit_timestamp || 'exit'}-${index}`,
+        returnPct,
+      }
+    })
+    .filter(Boolean)
+
+  if (!rows.length) {
+    return null
+  }
+
+  const maxAbsValue = rows.reduce((maxValue, row) => Math.max(maxValue, Math.abs(row.returnPct)), 0) || 1
+
+  return (
+    <div className="saved-temporality-mini-returns" aria-label="Miniatura de retorno por trade">
+      <div className="saved-temporality-mini-returns-baseline" aria-hidden="true" />
+      <div className="saved-temporality-mini-returns-bars">
+        {rows.map((row) => (
+          <div
+            key={row.id}
+            className="saved-temporality-mini-returns-column"
+            title={`${row.returnPct.toFixed(2)}%`}
+            style={{ '--mini-return-height-ratio': Math.max(Math.abs(row.returnPct) / maxAbsValue, 0.12) }}
+          >
+            <div className={`saved-temporality-mini-returns-bar ${row.returnPct >= 0 ? 'is-profit' : 'is-loss'}`} />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function resolveJobTradePreview(job) {
+  const bestResult = job?.result?.best_result || null
+  if (!bestResult) {
+    return []
+  }
+  if (Array.isArray(bestResult.test_visualization?.trades) && bestResult.test_visualization.trades.length) {
+    return bestResult.test_visualization.trades
+  }
+  if (Array.isArray(bestResult.visualization?.trades) && bestResult.visualization.trades.length) {
+    return bestResult.visualization.trades
+  }
+  if (Array.isArray(bestResult.train_visualization?.trades) && bestResult.train_visualization.trades.length) {
+    return bestResult.train_visualization.trades
+  }
+  return []
+}
+
+function waitForBestPairPoll(delayMs) {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, delayMs)
+  })
+}
+
+function resolveDisplayedParameterValue(parameter, config, bestReferenceParameters) {
+  if (config.mode === 'best') {
+    return bestReferenceParameters[parameter.name] ?? parameter.default
+  }
+  if (config.mode === 'range') {
+    return config.start
+  }
+  return config.value
+}
+
+function buildVisualizationSegments(bestResult) {
+  const segments = {}
+  if (bestResult?.visualization?.candles?.length) {
+    segments.full = {
+      ...bestResult.visualization,
+      metrics: bestResult.metrics || {},
+    }
+  }
+  if (bestResult?.train_visualization?.candles?.length) {
+    segments.train = {
+      ...bestResult.train_visualization,
+      metrics: bestResult.train_metrics || {},
+    }
+  }
+  if (bestResult?.test_visualization?.candles?.length) {
+    segments.test = {
+      ...bestResult.test_visualization,
+      metrics: bestResult.test_metrics || {},
+    }
+  }
+  return Object.keys(segments).length ? segments : null
+}
+
+function buildDatasetPreviewSegments(candles) {
+  if (!Array.isArray(candles) || !candles.length) {
+    return null
+  }
+  return {
+    full: {
+      candles,
+      trades: [],
+      equity_curve: [],
+      metrics: {},
+    },
+  }
+}
+
+function formatReferenceValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => formatReferenceValue(item)).join(', ')
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false'
+  }
+  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+    return '--'
+  }
+  return Number.isInteger(Number(value)) ? String(Number(value)) : Number(value).toFixed(4)
+}
+
+function groupParameters(parameters) {
+  const booleanParameters = parameters.filter((parameter) => parameter.type === 'bool')
+  const numericGroupsMap = new Map([
+    ['entry', { id: 'entry', kicker: 'Entrada', title: 'Triggers y setup', parameters: [] }],
+    ['trend', { id: 'trend', kicker: 'Tendencia', title: 'Tendencia y contexto', parameters: [] }],
+    ['risk', { id: 'risk', kicker: 'Riesgo', title: 'Riesgo y salida', parameters: [] }],
+    ['volatility', { id: 'volatility', kicker: 'Volatilidad', title: 'Volatilidad y adaptacion', parameters: [] }],
+    ['other', { id: 'other', kicker: 'Extra', title: 'Otros parametros', parameters: [] }],
+  ])
+
+  parameters
+    .filter((parameter) => parameter.type !== 'bool')
+    .forEach((parameter) => {
+      numericGroupsMap.get(resolveParameterGroup(parameter.name))?.parameters.push(parameter)
+    })
+
+  return {
+    booleanParameters,
+    numericGroups: Array.from(numericGroupsMap.values()).filter((group) => group.parameters.length > 0),
+  }
+}
+
+function resolveParameterGroup(name) {
+  if (name.startsWith('entry_')) {
+    return 'entry'
+  }
+  if (name.includes('take_profit') || name.includes('stop_loss') || name.includes('exit')) {
+    return 'risk'
+  }
+  if (name.includes('stop') || name.includes('target') || name.includes('exit')) {
+    return 'risk'
+  }
+  if (name.includes('ema') || name.includes('macd') || name.includes('trend')) {
+    return 'trend'
+  }
+  if (name.includes('volatility') || name.includes('regime') || name.includes('atr_min')) {
+    return 'volatility'
+  }
+  if (name.includes('bb') || name.includes('rsi') || name.includes('zone') || name.includes('pullback') || name.includes('atr_length')) {
+    return 'entry'
+  }
+  return 'other'
+}
+
+function resolvePrimaryMetrics(job) {
+  const bestResult = job?.result?.best_result || null
+  if (!bestResult) {
+    return {}
+  }
+  return bestResult.test_metrics || bestResult.metrics || bestResult.train_metrics || {}
+}
+
+function SummaryCard({ label, value, tone = 'neutral' }) {
+  return (
+    <article className={`chart-summary-card ${tone}`}>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </article>
+  )
+}
+
+function DashboardTelemetry({ label, value, tone = 'neutral' }) {
+  return (
+    <article className={`backtesting-telemetry ${tone}`}>
+      <span className="backtesting-telemetry-label">{label}</span>
+      <strong className="backtesting-telemetry-value">{value}</strong>
+    </article>
+  )
+}
+
+function MetaPill({ label, value, tone = 'neutral' }) {
+  return (
+    <div className={`backtesting-meta-pill ${tone}`}>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  )
+}
+
+function HelpTip({ parameter }) {
+  const help = parameter.help || {}
+  const tooltip = [help.description, help.common, help.limits].filter(Boolean).join(' ')
+  return (
+    <span className="help-tip" tabIndex={0} aria-label={tooltip} data-tooltip={tooltip}>
+      ?
+    </span>
+  )
+}
+
+function MetricsBlock({ metrics }) {
+  return (
+    <div className="metrics-block">
+      <div className="chart-summary-grid metrics-mini-grid">
+        <SummaryCard label="Profit %" value={formatMetric(metrics.net_profit_pct, '%')} tone={resolveMetricTone(metrics.net_profit_pct)} />
+        <SummaryCard label="Drawdown %" value={formatMetric(metrics.max_drawdown_pct, '%')} tone="drawdown" />
+        <SummaryCard label="Profit factor" value={formatMetric(metrics.profit_factor)} />
+        <SummaryCard label="Trades" value={formatMetric(metrics.total_trades, '', 0)} />
+      </div>
+    </div>
+  )
+}
+
+function TopResultsTable({ rows }) {
+  if (!rows.length) {
+    return null
+  }
+  return (
+    <div className="algorithm-table-wrap">
+      <table className="algorithm-table top-results-table">
+        <thead>
+          <tr>
+            <th>Profit %</th>
+            <th>DD %</th>
+            <th>PF</th>
+            <th>Trades</th>
+            <th>Parametros</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={`top-result-${index}`}>
+              <td>{formatMetric(row.metrics?.net_profit_pct, '%')}</td>
+              <td>{formatMetric(row.metrics?.max_drawdown_pct, '%')}</td>
+              <td>{formatMetric(row.metrics?.profit_factor)}</td>
+              <td>{formatMetric(row.metrics?.total_trades, '', 0)}</td>
+              <td>
+                <span className="top-result-params">{Object.entries(row.parameters || {}).slice(0, 4).map(([key, value]) => `${key}=${value}`).join(' · ')}</span>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function buildInitialParameterConfig(parameters) {
+  return (parameters || []).reduce((accumulator, parameter) => {
+    accumulator[parameter.name] = buildParameterConfig(parameter)
+    return accumulator
+  }, {})
+}
+
+function buildParameterConfig(parameter) {
+  return parameter.type === 'bool'
+    ? { mode: 'best', value: Boolean(parameter.default) }
+    : {
+        mode: 'best',
+        value: parameter.default,
+        start: parameter.default,
+        end: parameter.default,
+        step: parameter.step,
+      }
+}
+
+function formatMetric(value, suffix = '', digits = 2) {
+  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+    return '--'
+  }
+  return `${Number(value).toFixed(digits)}${suffix}`
+}
+
+function resolveMetricTone(value) {
+  if (value === undefined || value === null || Number(value) === 0) {
+    return 'neutral'
+  }
+  return Number(value) > 0 ? 'profit' : 'drawdown'
+}
+
+function RefreshGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="refresh-icon">
+      <path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M20 4v6h-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function SearchGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="search-icon">
+      <circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" strokeWidth="2" />
+      <path d="M20 20l-4.2-4.2" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  )
+}
+

@@ -1,0 +1,27 @@
+app:
+  symbol: BTCUSDT
+  market: futures
+  timeframe: 1h
+  history_limit: 300
+  evaluate_on_close_only: true
+  state_file: data/logs/runtime_state.json
+
+exchange:
+  name: binance
+  rest_base_url: https://fapi.binance.com
+  websocket_base_url: wss://fstream.binance.com/ws
+
+telegram:
+  enabled: false
+
+strategy:
+  name: rsi_macd_ema
+  params:
+    rsi_length: 14
+    rsi_long_threshold: 55
+    rsi_short_threshold: 45
+    ema_fast_length: 21
+    ema_slow_length: 55
+    macd_fast_length: 12
+    macd_slow_length: 26
+    macd_signal_length: 9

@@ -1,0 +1,17 @@
+[Unit]
+Description=SimpleSeasonal Backend
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=facundo
+WorkingDirectory=/opt/work/modeloIA01
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/work/modeloIA01/.env
+ExecStart=/opt/work/modeloIA01/.venv/bin/python /opt/work/modeloIA01/backend/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

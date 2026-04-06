@@ -1,0 +1,16 @@
+[Unit]
+Description=SimpleSeasonal Frontend
+After=network-online.target simple-seasonal-backend.service
+Wants=network-online.target simple-seasonal-backend.service
+
+[Service]
+Type=simple
+User=facundo
+WorkingDirectory=/opt/work/modeloIA01/frontend
+EnvironmentFile=-/opt/work/modeloIA01/.env
+ExecStart=/usr/bin/npm run dev -- --host 0.0.0.0 --strictPort
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

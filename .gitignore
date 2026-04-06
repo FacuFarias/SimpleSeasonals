@@ -1,0 +1,15 @@
+.env
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+logs/*.log
+logs/*.json
+*.pyc
+*.pyo
+*.pyd
+frontend/node_modules/
+frontend/dist/
+data/platform.db
+backend/data/platform.db
+backend/backtesting_python/walk_forward_bnbusdt_dd10_window_details.csv

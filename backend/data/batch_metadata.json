@@ -1,0 +1,22 @@
+{
+  "items": {
+    "backend/data/stocks/AMZN_30m_yahoo.csv": {
+      "tags": [
+        "TECH"
+      ]
+    },
+    "backend/data/stocks/BABA_30m_yahoo.csv": {
+      "tags": [
+        "TECH"
+      ]
+    },
+    "backend/data/stocks/MSFT_30m_yahoo.csv": {
+      "tags": [
+        "TECH"
+      ]
+    }
+  },
+  "registry": [
+    "TECH"
+  ]
+}

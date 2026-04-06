@@ -1,0 +1,4 @@
+strategy_name,market,symbol,timeframe,indicators,net_profit,profit_factor,win_rate,max_drawdown,total_trades,notes
+rsi_macd_ema,futures,BTCUSDT,1h,"RSI|MACD|EMA",,,,,,
+bb_rsi_atr,futures,BTCUSDT,1h,"Bollinger|RSI|ATR",,,,,,
+ema_macd_adx,futures,BTCUSDT,1h,"EMA|MACD|ADX",,,,,,
