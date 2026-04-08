@@ -27,7 +27,10 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
 
   const currentSegment = segments?.[selectedSegment] || segmentEntries[0]?.[1] || null
   const segmentBounds = useMemo(() => getSegmentBounds(currentSegment), [currentSegment])
+  const availableYears = useMemo(() => calculateAvailableYears(currentSegment), [currentSegment])
+  const rangeOptions = useMemo(() => buildRangeOptions(availableYears), [availableYears])
   const filtered = useMemo(() => filterVisualizationByRange(currentSegment, range, customRange), [currentSegment, range, customRange])
+  const visibleRange = useMemo(() => getCandlesBounds(filtered?.candles), [filtered])
   const activeSegment = manualSelectionState.generatedSegment || filtered
   const activeSeasonalVisualization = useMemo(
     () => (manualSelectionState.period ? buildManualSeasonalVisualization(manualSelectionState.period) : seasonalVisualization),
@@ -70,6 +73,13 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
     })
   }, [segmentBounds])
 
+  useEffect(() => {
+    if (rangeOptions.some((option) => option.id === range)) {
+      return
+    }
+    setRange(rangeOptions.some((option) => option.id === '5y') ? '5y' : rangeOptions[0]?.id || '1y')
+  }, [range, rangeOptions])
+
   if (!currentSegment) {
     return null
   }
@@ -79,6 +89,28 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
       <div className="panel-header compact">
         <h2>Visualizacion</h2>
         <div className="panel-header-actions">
+          {onBestPairRequest ? (
+            <button
+              type="button"
+              className="primary-button compact-action-button"
+              onClick={async () => {
+                try {
+                  await onBestPairRequest(visibleRange)
+                } catch {
+                  // El toast se resuelve aguas arriba.
+                }
+              }}
+              disabled={bestPairLoading || !visibleRange.start || !visibleRange.end}
+              title="Crear mejores pares para el rango visible"
+            >
+              {bestPairLoading ? (
+                <span className="best-pair-button-state">
+                  <span className="best-pair-spinner" aria-hidden="true" />
+                  {`Creando ${Math.round(Number(bestPairProgressPct) || 0)}%`}
+                </span>
+              ) : 'Crear mejores pares'}
+            </button>
+          ) : null}
           {segmentEntries.length > 1 ? (
             <div className="view-switch" role="tablist" aria-label="Segmento de backtest">
               {segmentEntries.map(([key]) => (
@@ -89,47 +121,12 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
             </div>
           ) : null}
           <div className="range-switch" role="tablist" aria-label="Periodo simulado">
-            {RANGE_OPTIONS.map((option) => (
+            {rangeOptions.map((option) => (
               <button key={option.id} type="button" className={`range-switch-button ${range === option.id ? 'active' : ''}`} onClick={() => setRange(option.id)}>
                 {option.label}
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="ghost-button compact-action-button"
-            onClick={async () => {
-              if (!filtered.candles.length) {
-                return
-              }
-              if (typeof onBestPairRequest === 'function') {
-                const visibleRange = {
-                  start: filtered.candles[0]?.timestamp || '',
-                  end: filtered.candles[filtered.candles.length - 1]?.timestamp || '',
-                }
-                const resolved = await onBestPairRequest(visibleRange)
-                if (!resolved?.period) {
-                  return
-                }
-                setManualSelectionState({ armed: false, period: resolved.period, generatedSegment: resolved.segment || null })
-                return
-              }
-              const bestPeriod = findBestSeasonalPeriod(filtered)
-              if (!bestPeriod) {
-                return
-              }
-              const generatedSegment = buildManualSeasonalSegment(filtered, bestPeriod)
-              setManualSelectionState({ armed: false, period: bestPeriod, generatedSegment })
-            }}
-            disabled={!filtered.candles.length || bestPairLoading}
-          >
-            {bestPairLoading ? (
-              <span className="best-pair-button-state">
-                <span className="best-pair-spinner" aria-hidden="true" />
-                <span>{Math.round(bestPairProgressPct)}%</span>
-              </span>
-            ) : 'Mejores pares'}
-          </button>
         </div>
       </div>
 
@@ -186,27 +183,29 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
           {displayedEquityCurve.length ? <EquityChart data={displayedEquityCurve} layoutVersion={layoutVersion} /> : <div className="chart-placeholder equity-placeholder">No hay curva de capital para mostrar.</div>}
         </div>
 
-        <TradeReturnsPanel trades={activeSegment.trades} title="Retorno por trade" subtitle="Porcentaje neto de cada operacion del tramo visible" />
+        <div className="backtest-trade-grid">
+          <TradeReturnsPanel trades={activeSegment.trades} title="Retorno por trade" subtitle="Porcentaje neto de cada operacion del tramo visible" />
 
-        <details className="trade-list-panel backtest-trade-list-panel">
-          <summary className="trade-list-header trade-list-summary">
-            <strong>Ultimas operaciones</strong>
-            <span>{activeSegment.trades.length} trades</span>
-          </summary>
-          <div className="trade-list">
-            {activeSegment.trades.slice(-8).reverse().map((trade, index) => (
-              <article key={`${trade.entry_timestamp}-${trade.exit_timestamp}-${index}`} className="trade-item">
-                <div className="signal-row">
-                  <strong>{trade.side}</strong>
-                  <span className={`badge ${(trade.net_pnl || 0) >= 0 ? 'success' : 'danger'}`}>{formatCurrency(trade.net_pnl)}</span>
-                </div>
-                <p>{trade.reason}</p>
-                <small>{formatDate(trade.entry_timestamp)} {'->'} {formatDate(trade.exit_timestamp)}</small>
-              </article>
-            ))}
-            {!activeSegment.trades.length ? <p className="empty-copy">Sin operaciones en el rango seleccionado.</p> : null}
-          </div>
-        </details>
+          <details className="trade-list-panel backtest-trade-list-panel" open>
+            <summary className="trade-list-header trade-list-summary">
+              <strong>Ultimas operaciones</strong>
+              <span>{activeSegment.trades.length} trades</span>
+            </summary>
+            <div className="trade-list">
+              {activeSegment.trades.slice(-8).reverse().map((trade, index) => (
+                <article key={`${trade.entry_timestamp}-${trade.exit_timestamp}-${index}`} className="trade-item">
+                  <div className="signal-row">
+                    <strong>{trade.side}</strong>
+                    <span className={`badge ${(trade.net_pnl || 0) >= 0 ? 'success' : 'danger'}`}>{formatCurrency(trade.net_pnl)}</span>
+                  </div>
+                  <p>{trade.reason}</p>
+                  <small>{formatDate(trade.entry_timestamp)} {'->'} {formatDate(trade.exit_timestamp)}</small>
+                </article>
+              ))}
+              {!activeSegment.trades.length ? <p className="empty-copy">Sin operaciones en el rango seleccionado.</p> : null}
+            </div>
+          </details>
+        </div>
       </div>
     </section>
   )
@@ -216,12 +215,13 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
   const shellRef = useRef(null)
   const containerRef = useRef(null)
   const chartRef = useRef(null)
+  const containerSize = useMeasuredElement(containerRef)
   const [overlayItems, setOverlayItems] = useState([])
   const [selectionPreview, setSelectionPreview] = useState(null)
   const selectionDragRef = useRef(null)
 
   useEffect(() => {
-    if (!containerRef.current || !candles.length) {
+    if (!containerRef.current || !candles.length || containerSize.width <= 0 || containerSize.height <= 0) {
       return undefined
     }
 
@@ -231,7 +231,9 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
     }
 
     const chart = createChart(containerRef.current, {
-      autoSize: true,
+      autoSize: false,
+      width: containerSize.width,
+      height: containerSize.height,
       layout: {
         background: { color: 'rgba(0, 0, 0, 0)' },
         textColor: '#c9d4ff',
@@ -264,7 +266,7 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
 
     areaSeries.setData(seasonalSeries)
     chart.timeScale().fitContent()
-  chartRef.current = chart
+    chartRef.current = chart
 
     // console.debug('[SeasonalChart] init', {
     //   candles: candles.length,
@@ -275,42 +277,20 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
     // })
 
     const syncOverlayItems = () => {
-      const nextWidth = containerRef.current?.clientWidth || 0
-      const nextHeight = containerRef.current?.clientHeight || 0
-      if (nextWidth > 0 && nextHeight > 0) {
-        chart.resize(nextWidth, nextHeight)
-      }
       const nextOverlayItems = buildSeasonalOverlayItems(chart, seasonalVisualization, seasonalSeries)
-      // console.debug('[SeasonalChart] overlays', {
-      //   seasonalVisualization,
-      //   overlayCount: nextOverlayItems.length,
-      //   overlayItems: nextOverlayItems,
-      //   chartWidth: containerRef.current?.clientWidth || 0,
-      //   chartHeight: containerRef.current?.clientHeight || 0,
-      // })
-      // if (nextOverlayItems.length) {
-      //   console.table(nextOverlayItems)
-      // }
       setOverlayItems(nextOverlayItems)
     }
 
     syncOverlayItems()
     chart.timeScale().subscribeVisibleTimeRangeChange(syncOverlayItems)
 
-    const resizeObserver = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => syncOverlayItems())
-      : null
-
-    resizeObserver?.observe(containerRef.current)
-
     return () => {
       chart.timeScale().unsubscribeVisibleTimeRangeChange(syncOverlayItems)
-      resizeObserver?.disconnect()
       setOverlayItems([])
       chartRef.current = null
       chart.remove()
     }
-  }, [candles, seasonalVisualization, layoutVersion])
+  }, [candles, seasonalVisualization, layoutVersion, containerSize.height, containerSize.width])
 
   useEffect(() => {
     if (!manualSelectionArmed) {
@@ -451,9 +431,10 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
 
 function EquityChart({ data, layoutVersion }) {
   const containerRef = useRef(null)
+  const containerSize = useMeasuredElement(containerRef)
 
   useEffect(() => {
-    if (!containerRef.current || !data.length) {
+    if (!containerRef.current || !data.length || containerSize.width <= 0 || containerSize.height <= 0) {
       return undefined
     }
 
@@ -461,7 +442,9 @@ function EquityChart({ data, layoutVersion }) {
     const last = data[data.length - 1]?.equity || 0
     const positive = last >= first
     const chart = createChart(containerRef.current, {
-      autoSize: true,
+      autoSize: false,
+      width: containerSize.width,
+      height: containerSize.height,
       layout: {
         background: { color: 'rgba(0, 0, 0, 0)' },
         textColor: '#c9d4ff',
@@ -491,25 +474,48 @@ function EquityChart({ data, layoutVersion }) {
     areaSeries.setData(data.map((point) => ({ time: toUnixTime(point.timestamp), value: point.equity })))
     chart.timeScale().fitContent()
 
-    const resizeObserver = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => {
-        const nextWidth = containerRef.current?.clientWidth || 0
-        const nextHeight = containerRef.current?.clientHeight || 0
-        if (nextWidth > 0 && nextHeight > 0) {
-          chart.resize(nextWidth, nextHeight)
-        }
-      })
-      : null
-
-    resizeObserver?.observe(containerRef.current)
-
     return () => {
-      resizeObserver?.disconnect()
       chart.remove()
     }
-  }, [data, layoutVersion])
+  }, [data, layoutVersion, containerSize.height, containerSize.width])
 
   return <div ref={containerRef} className="equity-chart-canvas" />
+}
+
+function useMeasuredElement(ref) {
+  const [size, setSize] = useState({ width: 0, height: 0 })
+
+  useEffect(() => {
+    const element = ref.current
+    if (!element) {
+      return undefined
+    }
+
+    const updateSize = () => {
+      const nextWidth = Math.round(element.clientWidth || 0)
+      const nextHeight = Math.round(element.clientHeight || 0)
+      setSize((current) => (
+        current.width === nextWidth && current.height === nextHeight
+          ? current
+          : { width: nextWidth, height: nextHeight }
+      ))
+    }
+
+    updateSize()
+
+    if (typeof ResizeObserver !== 'function') {
+      return undefined
+    }
+
+    const resizeObserver = new ResizeObserver(() => updateSize())
+    resizeObserver.observe(element)
+
+    return () => {
+      resizeObserver.disconnect()
+    }
+  }, [ref])
+
+  return size
 }
 
 function filterVisualizationByRange(segment, range, customRange) {
@@ -536,6 +542,14 @@ function filterVisualizationByRange(segment, range, customRange) {
     threshold.setFullYear(threshold.getFullYear() - 5)
     startDate = threshold
     endDate = lastTimestamp
+  } else if (range === '10y') {
+    threshold.setFullYear(threshold.getFullYear() - 10)
+    startDate = threshold
+    endDate = lastTimestamp
+  } else if (range === '20y') {
+    threshold.setFullYear(threshold.getFullYear() - 20)
+    startDate = threshold
+    endDate = lastTimestamp
   } else if (range === 'custom') {
     startDate = customRange?.start ? new Date(`${customRange.start}T00:00:00`) : new Date(candles[0].timestamp)
     endDate = customRange?.end ? new Date(`${customRange.end}T23:59:59`) : lastTimestamp
@@ -558,6 +572,34 @@ function filterVisualizationByRange(segment, range, customRange) {
   }
 }
 
+function buildRangeOptions(availableYears) {
+  const options = [...RANGE_OPTIONS.slice(0, 3)]
+  if (availableYears >= 10) {
+    options.push({ id: '10y', label: '10A' })
+  }
+  if (availableYears >= 20) {
+    options.push({ id: '20y', label: '20A' })
+  }
+  if (availableYears > 5) {
+    options.push({ id: 'max', label: 'MAX' })
+  }
+  options.push(RANGE_OPTIONS[RANGE_OPTIONS.length - 1])
+  return options
+}
+
+function calculateAvailableYears(segment) {
+  const candles = segment?.candles || []
+  if (candles.length < 2) {
+    return 0
+  }
+  const start = new Date(candles[0].timestamp)
+  const end = new Date(candles[candles.length - 1].timestamp)
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return 0
+  }
+  return Math.max(0, (end.getTime() - start.getTime()) / (365.25 * 24 * 60 * 60 * 1000))
+}
+
 function buildVisualizationSummary(segment, seasonalVisualization = null) {
   const equityCurve = segment?.equity_curve || []
   const trades = segment?.trades || []
@@ -571,15 +613,15 @@ function buildVisualizationSummary(segment, seasonalVisualization = null) {
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : trades.length ? Number.POSITIVE_INFINITY : null
   const maxDrawdownPct = calculateMaxDrawdownPct(equityCurve)
   const netProfit = hasEquityWindow ? lastEquity - firstEquity : null
-  const netProfitPct = hasEquityWindow ? (netProfit / firstEquity) * 100 : null
+  const averageTradeReturnPct = calculateAverageTradeReturnPct(trades)
   const annualizedProfitPct = annualizeProfitPct(trades, seasonalVisualization)
   return {
     totalTrades: trades.length,
-    netProfitPct: formatPercentValue(netProfitPct),
+    netProfitPct: formatPercentValue(averageTradeReturnPct),
     annualizedProfitPct: formatPercentValue(annualizedProfitPct),
     maxDrawdownPct: formatPercentValue(maxDrawdownPct),
     profitFactor: formatMetricValue(profitFactor),
-    profitTone: resolveProfitTone(netProfit),
+    profitTone: resolveProfitTone(averageTradeReturnPct),
     annualizedProfitTone: resolveProfitTone(annualizedProfitPct),
     profitFactorTone: resolveProfitTone(profitFactor),
   }
@@ -595,7 +637,21 @@ function annualizeProfitPct(trades, seasonalVisualization) {
     return null
   }
 
-  const averageReturnPct = tradeRows
+  const averageReturnPct = calculateAverageTradeReturnPct(tradeRows)
+  if (!Number.isFinite(averageReturnPct)) {
+    return null
+  }
+
+  const periodReturn = averageReturnPct / 100
+  if (periodReturn <= -1) {
+    return -100
+  }
+  return (Math.pow(1 + periodReturn, 365 / spanDays) - 1) * 100
+}
+
+function calculateAverageTradeReturnPct(trades) {
+  const tradeRows = Array.isArray(trades) ? trades : []
+  const returns = tradeRows
     .map((trade) => {
       const explicitReturn = Number(trade?.return_pct)
       if (Number.isFinite(explicitReturn)) {
@@ -610,15 +666,11 @@ function annualizeProfitPct(trades, seasonalVisualization) {
     })
     .filter((value) => Number.isFinite(value))
 
-  if (!averageReturnPct.length) {
+  if (!returns.length) {
     return null
   }
 
-  const periodReturn = (averageReturnPct.reduce((total, value) => total + value, 0) / averageReturnPct.length) / 100
-  if (periodReturn <= -1) {
-    return -100
-  }
-  return (Math.pow(1 + periodReturn, 365 / spanDays) - 1) * 100
+  return returns.reduce((total, value) => total + value, 0) / returns.length
 }
 
 function resolveSeasonalSpanDays(seasonalVisualization) {
@@ -671,7 +723,15 @@ function calculateMaxDrawdownPct(equityCurve) {
 }
 
 function rangeLabel(range) {
-  return RANGE_OPTIONS.find((option) => option.id === range)?.label || 'Max'
+  return {
+    '1y': '1A',
+    '3y': '3A',
+    '5y': '5A',
+    '10y': '10A',
+    '20y': '20A',
+    'max': 'MAX',
+    'custom': 'Fechas',
+  }[range] || 'MAX'
 }
 
 function getSegmentBounds(segment) {
@@ -682,6 +742,16 @@ function getSegmentBounds(segment) {
   return {
     start: formatDateInput(candles[0].timestamp),
     end: formatDateInput(candles[candles.length - 1].timestamp),
+  }
+}
+
+function getCandlesBounds(candles) {
+  if (!Array.isArray(candles) || !candles.length) {
+    return { start: '', end: '' }
+  }
+  return {
+    start: formatDateInput(candles[0]?.timestamp),
+    end: formatDateInput(candles[candles.length - 1]?.timestamp),
   }
 }
 

@@ -3,6 +3,7 @@ import { usePlatformData } from '../PlatformContext'
 
 const NAV_ITEMS = [
   { to: '/seasonals', label: 'Seasonals' },
+  { to: '/seasonals-compuesta', label: 'Est. Compuesta' },
   { to: '/telegram', label: 'Telegram chats' },
   { to: '/batches', label: 'Batches' },
   { to: '/signals', label: 'Historial de senales' },

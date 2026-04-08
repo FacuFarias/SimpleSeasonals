@@ -64,7 +64,7 @@ export function resolveSeasonalVisualization(baseConfig, parameterOverrides = nu
 }
 
 function buildCustomBacktestAlgorithm(row) {
-  const params = row?.params || {}
+  const params = sanitizeSeasonalVisualizationParams(row?.params || {})
   const parameterRanges = params.parameter_ranges || {}
   const parameters = [
     ...Object.entries(params)
@@ -83,6 +83,7 @@ function buildCustomBacktestAlgorithm(row) {
     engine_name: row.engine_name,
     history_limit: row.history_limit || 80,
     enabled: Boolean(row.enabled),
+    compound_enabled: row.compound_enabled !== false,
     parameters,
     base_params: { ...params },
     source_type: row.source_type,
@@ -91,6 +92,8 @@ function buildCustomBacktestAlgorithm(row) {
     symbol: String(row?.symbol || binding.symbol || ''),
     timeframe: String(row?.timeframe || binding.timeframe || ''),
     market: String(row?.market || binding.market || ''),
+    metrics: row?.metrics || {},
+    optimization_summary: row?.metrics?.optimization || null,
     seasonal_visualization: buildSeasonalVisualizationConfig(params),
   }
 }
@@ -344,8 +347,9 @@ function parseMonthDay(value) {
 }
 
 function buildSeasonalVisualizationConfig(params) {
-  const entryDates = Array.isArray(params.allowed_calendar_dates)
-    ? params.allowed_calendar_dates
+  const normalizedParams = sanitizeSeasonalVisualizationParams(params)
+  const entryDates = Array.isArray(normalizedParams.allowed_calendar_dates)
+    ? normalizedParams.allowed_calendar_dates
         .map((value) => parseMonthDay(value))
         .filter(Boolean)
         .map((item, index) => ({ ...item, label: index === 0 ? 'Entrada' : `Entrada ${index + 1}` }))
@@ -353,10 +357,31 @@ function buildSeasonalVisualizationConfig(params) {
 
   return {
     entry_dates: entryDates,
-    entry_window: buildWindowFromParams(params, 'start', 'end', Boolean(params.enable_date_range)),
-    take_profit_window: buildWindowFromParams(params, 'take_profit_start', 'take_profit_end', String(params.take_profit_type || '').toLowerCase() === 'date'),
-    stop_loss_window: buildWindowFromParams(params, 'stop_loss_start', 'stop_loss_end', String(params.stop_loss_type || '').toLowerCase() === 'date'),
+    entry_window: buildWindowFromParams(normalizedParams, 'start', 'end', Boolean(normalizedParams.enable_date_range)),
+    take_profit_window: buildWindowFromParams(normalizedParams, 'take_profit_start', 'take_profit_end', String(normalizedParams.take_profit_type || '').toLowerCase() === 'date'),
+    stop_loss_window: buildWindowFromParams(normalizedParams, 'stop_loss_start', 'stop_loss_end', String(normalizedParams.stop_loss_type || '').toLowerCase() === 'date'),
   }
+}
+
+function sanitizeSeasonalVisualizationParams(params) {
+  const nextParams = { ...(params || {}) }
+
+  if (nextParams.enable_calendar_dates && Array.isArray(nextParams.allowed_calendar_dates) && nextParams.allowed_calendar_dates.length) {
+    delete nextParams.entry_month
+    delete nextParams.entry_day
+  }
+
+  if (String(nextParams.take_profit_type || '').toLowerCase() === 'date') {
+    delete nextParams.take_profit_month
+    delete nextParams.take_profit_day
+  }
+
+  if (String(nextParams.stop_loss_type || '').toLowerCase() === 'date') {
+    delete nextParams.stop_loss_month
+    delete nextParams.stop_loss_day
+  }
+
+  return nextParams
 }
 
 function buildWindowFromParams(params, startPrefix, endPrefix, enabled) {

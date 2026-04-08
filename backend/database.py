@@ -96,6 +96,8 @@ def init_db(database_url: str) -> None:
                 "INSERT INTO algorithm_runtime (algorithm_slug) VALUES (%s) ON CONFLICT (algorithm_slug) DO NOTHING",
                 (algorithm["slug"],),
             )
+
+        _ensure_seed_compound_strategy(connection)
         connection.commit()
 
 
@@ -128,15 +130,36 @@ def get_enabled_algorithms(database_url: str) -> list[dict[str, Any]]:
 
 def set_algorithm_enabled(database_url: str, slug: str, enabled: bool) -> dict[str, Any] | None:
     with connect(database_url) as connection:
-        current = connection.execute("SELECT source_type, symbol, timeframe FROM algorithms WHERE slug = %s", (slug,)).fetchone()
+        current = connection.execute("SELECT source_type, symbol, timeframe, compound_enabled FROM algorithms WHERE slug = %s", (slug,)).fetchone()
         if current is None:
             return None
+        if enabled and not bool(current.get("compound_enabled", True)):
+            raise ValueError("La temporalidad debe estar habilitada para poder activar notificaciones")
         if enabled and str(current["source_type"] or "") == "custom_builder":
             if not str(current["symbol"] or "").strip() or not str(current["timeframe"] or "").strip():
                 raise ValueError("La seasonal debe estar ligada a un activo y timeframe antes de activarse")
         cursor = connection.execute(
             "UPDATE algorithms SET enabled = %s, updated_at = NOW() WHERE slug = %s",
             (enabled, slug),
+        )
+        connection.commit()
+        if cursor.rowcount == 0:
+            return None
+    for algorithm in list_algorithms(database_url):
+        if algorithm["slug"] == slug:
+            return algorithm
+    return None
+
+
+def set_algorithm_compound_enabled(database_url: str, slug: str, compound_enabled: bool) -> dict[str, Any] | None:
+    with connect(database_url) as connection:
+        current = connection.execute("SELECT enabled FROM algorithms WHERE slug = %s", (slug,)).fetchone()
+        if current is None:
+            return None
+        next_enabled = bool(current["enabled"]) if compound_enabled else False
+        cursor = connection.execute(
+            "UPDATE algorithms SET compound_enabled = %s, enabled = %s, updated_at = NOW() WHERE slug = %s",
+            (compound_enabled, next_enabled, slug),
         )
         connection.commit()
         if cursor.rowcount == 0:
@@ -350,16 +373,16 @@ def create_backtest_job(database_url: str, *, job_id: str, algorithm_id: str, da
         connection.commit()
 
 
-def list_backtest_jobs(database_url: str, limit: int = 20) -> list[dict[str, Any]]:
+def list_backtest_jobs(database_url: str, limit: int = 200, *, include_full_result: bool = False) -> list[dict[str, Any]]:
     with connect(database_url) as connection:
         rows = connection.execute("SELECT * FROM backtest_jobs ORDER BY created_at DESC, id DESC LIMIT %s", (limit,)).fetchall()
-    return [_backtest_job_row_to_dict(row) for row in rows]
+    return [_backtest_job_row_to_dict(row, include_full_result=include_full_result) for row in rows]
 
 
 def get_backtest_job(database_url: str, job_id: str) -> dict[str, Any] | None:
     with connect(database_url) as connection:
         row = connection.execute("SELECT * FROM backtest_jobs WHERE id = %s", (job_id,)).fetchone()
-    return _backtest_job_row_to_dict(row) if row is not None else None
+    return _backtest_job_row_to_dict(row, include_full_result=True) if row is not None else None
 
 
 def delete_backtest_job(database_url: str, job_id: str) -> bool:
@@ -372,6 +395,110 @@ def delete_backtest_job(database_url: str, job_id: str) -> bool:
         cursor = connection.execute("DELETE FROM backtest_jobs WHERE id = %s", (job_id,))
         connection.commit()
     return cursor.rowcount > 0
+
+
+def list_compound_strategies(database_url: str) -> list[dict[str, Any]]:
+    with connect(database_url) as connection:
+        rows = connection.execute(
+            """
+            SELECT s.id, s.slug, s.name, s.description, s.created_at, s.updated_at, i.algorithm_slug, i.position
+            FROM compound_strategies s
+            LEFT JOIN compound_strategy_items i ON i.strategy_id = s.id
+            ORDER BY LOWER(s.name), s.id, i.position, i.id
+            """
+        ).fetchall()
+    return _compound_strategies_rows_to_dicts(rows)
+
+
+def create_compound_strategy(
+    database_url: str,
+    *,
+    name: str,
+    description: str,
+    algorithm_slugs: list[str],
+) -> dict[str, Any]:
+    normalized_name = str(name or "").strip()
+    if not normalized_name:
+        raise ValueError("name es obligatorio")
+    normalized_description = str(description or "").strip()
+    normalized_slugs = _normalize_algorithm_slugs(algorithm_slugs)
+
+    with connect(database_url) as connection:
+        existing = connection.execute(
+            "SELECT id FROM compound_strategies WHERE LOWER(name) = LOWER(%s)",
+            (normalized_name,),
+        ).fetchone()
+        if existing is not None:
+            raise ValueError("Ya existe una estrategia compuesta con ese nombre")
+
+        _ensure_algorithms_exist(connection, normalized_slugs)
+        slug = _create_unique_compound_strategy_slug(connection, normalized_name)
+        row = connection.execute(
+            """
+            INSERT INTO compound_strategies (slug, name, description)
+            VALUES (%s, %s, %s)
+            RETURNING id
+            """,
+            (slug, normalized_name, normalized_description),
+        ).fetchone()
+        strategy_id = int(row["id"])
+        _replace_compound_strategy_items(connection, strategy_id, normalized_slugs)
+        connection.commit()
+
+    for strategy in list_compound_strategies(database_url):
+        if strategy["slug"] == slug:
+            return strategy
+    raise ValueError("No se pudo crear la estrategia compuesta")
+
+
+def update_compound_strategy(
+    database_url: str,
+    *,
+    slug: str,
+    name: str,
+    description: str,
+    algorithm_slugs: list[str],
+) -> dict[str, Any] | None:
+    normalized_name = str(name or "").strip()
+    if not normalized_name:
+        raise ValueError("name es obligatorio")
+    normalized_description = str(description or "").strip()
+    normalized_slugs = _normalize_algorithm_slugs(algorithm_slugs)
+
+    with connect(database_url) as connection:
+        current = connection.execute(
+            "SELECT id FROM compound_strategies WHERE slug = %s",
+            (slug,),
+        ).fetchone()
+        if current is None:
+            return None
+
+        duplicated = connection.execute(
+            "SELECT id FROM compound_strategies WHERE LOWER(name) = LOWER(%s) AND slug <> %s",
+            (normalized_name, slug),
+        ).fetchone()
+        if duplicated is not None:
+            raise ValueError("Ya existe una estrategia compuesta con ese nombre")
+
+        _ensure_algorithms_exist(connection, normalized_slugs)
+        strategy_id = int(current["id"])
+        connection.execute(
+            """
+            UPDATE compound_strategies
+            SET name = %s,
+                description = %s,
+                updated_at = NOW()
+            WHERE slug = %s
+            """,
+            (normalized_name, normalized_description, slug),
+        )
+        _replace_compound_strategy_items(connection, strategy_id, normalized_slugs)
+        connection.commit()
+
+    for strategy in list_compound_strategies(database_url):
+        if strategy["slug"] == slug:
+            return strategy
+    return None
 
 
 def find_best_completed_backtest_reference(database_url: str, algorithm_id: str, dataset_id: str) -> dict[str, Any] | None:
@@ -634,6 +761,7 @@ def _algorithm_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "engine_name": row["engine_name"],
         "history_limit": int(row["history_limit"]),
         "enabled": bool(row["enabled"]),
+        "compound_enabled": bool(row.get("compound_enabled", True)),
         "params": _decode_json_value(row["params_json"], {}),
         "metrics": _decode_json_value(row.get("metrics_json"), {}),
         "source_type": row["source_type"] or "default",
@@ -647,6 +775,127 @@ def _algorithm_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "runtime_updated_at": _serialize_datetime(row.get("runtime_updated_at")),
         "updated_at": _serialize_datetime(row.get("updated_at")),
     }
+
+
+def _compound_strategies_rows_to_dicts(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_id: dict[int, dict[str, Any]] = {}
+
+    for row in rows:
+        strategy_id = int(row["id"])
+        strategy = by_id.get(strategy_id)
+        if strategy is None:
+            strategy = {
+                "id": strategy_id,
+                "slug": row["slug"],
+                "name": row["name"],
+                "description": row.get("description") or "",
+                "algorithm_slugs": [],
+                "created_at": _serialize_datetime(row.get("created_at")),
+                "updated_at": _serialize_datetime(row.get("updated_at")),
+            }
+            by_id[strategy_id] = strategy
+
+        algorithm_slug = str(row.get("algorithm_slug") or "").strip()
+        if algorithm_slug:
+            strategy["algorithm_slugs"].append(algorithm_slug)
+
+    return list(by_id.values())
+
+
+def _normalize_algorithm_slugs(values: list[str] | tuple[str, ...] | None) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+
+    for value in values or []:
+        slug = str(value or "").strip()
+        if not slug or slug in seen:
+            continue
+        seen.add(slug)
+        normalized.append(slug)
+
+    return normalized
+
+
+def _ensure_algorithms_exist(connection: psycopg.Connection, algorithm_slugs: list[str]) -> None:
+    if not algorithm_slugs:
+        return
+    rows = connection.execute(
+        "SELECT slug FROM algorithms WHERE slug = ANY(%s)",
+        (algorithm_slugs,),
+    ).fetchall()
+    existing = {str(row["slug"]) for row in rows}
+    missing = [slug for slug in algorithm_slugs if slug not in existing]
+    if missing:
+        raise ValueError(f"Temporalidades inexistentes: {', '.join(missing)}")
+
+
+def _create_unique_compound_strategy_slug(connection: psycopg.Connection, name: str) -> str:
+    base_slug = _slugify_name(name) or "compound-strategy"
+    candidate = base_slug
+    suffix = 2
+
+    while connection.execute("SELECT 1 FROM compound_strategies WHERE slug = %s", (candidate,)).fetchone() is not None:
+        candidate = f"{base_slug}-{suffix}"
+        suffix += 1
+
+    return candidate
+
+
+def _replace_compound_strategy_items(connection: psycopg.Connection, strategy_id: int, algorithm_slugs: list[str]) -> None:
+    connection.execute("DELETE FROM compound_strategy_items WHERE strategy_id = %s", (strategy_id,))
+    for position, algorithm_slug in enumerate(algorithm_slugs):
+        connection.execute(
+            """
+            INSERT INTO compound_strategy_items (strategy_id, algorithm_slug, position)
+            VALUES (%s, %s, %s)
+            """,
+            (strategy_id, algorithm_slug, position),
+        )
+
+
+def _ensure_seed_compound_strategy(connection: psycopg.Connection) -> None:
+    existing = connection.execute(
+        "SELECT id FROM compound_strategies WHERE slug = %s OR LOWER(name) = LOWER(%s)",
+        ("estrategia-compuesta-1", "Estrategia Compuesta 1"),
+    ).fetchone()
+    if existing is not None:
+        return
+
+    rows = connection.execute(
+        """
+        SELECT slug, symbol, market, source_type, engine_name
+        FROM algorithms
+        WHERE engine_name = 'seasonal_strategy'
+        ORDER BY source_type DESC, symbol, market, name, slug
+        """
+    ).fetchall()
+
+    by_asset: dict[str, list[str]] = {}
+    fallback: list[str] = []
+    for row in rows:
+        slug = str(row.get("slug") or "").strip()
+        if not slug:
+            continue
+        fallback.append(slug)
+        asset_key = f"{str(row.get('symbol') or '').strip()}::{str(row.get('market') or '').strip()}"
+        by_asset.setdefault(asset_key, []).append(slug)
+
+    selected_slugs: list[str] = []
+    if by_asset:
+        grouped = sorted(by_asset.values(), key=lambda items: (-len(items), items[0]))
+        selected_slugs = grouped[0][:4]
+    if not selected_slugs:
+        selected_slugs = fallback[:4]
+
+    row = connection.execute(
+        """
+        INSERT INTO compound_strategies (slug, name, description)
+        VALUES (%s, %s, %s)
+        RETURNING id
+        """,
+        ("estrategia-compuesta-1", "Estrategia Compuesta 1", "Seed inicial de estrategia compuesta"),
+    ).fetchone()
+    _replace_compound_strategy_items(connection, int(row["id"]), selected_slugs)
 
 
 def _slugify_name(value: str) -> str:
@@ -667,7 +916,7 @@ def _telegram_chat_row_to_dict(row: dict[str, Any], include_secret: bool = False
     return data
 
 
-def _backtest_job_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+def _backtest_job_row_to_dict(row: dict[str, Any], *, include_full_result: bool = True) -> dict[str, Any]:
     dataset = {
         "id": row["dataset_id"],
         "symbol": row["symbol"],
@@ -675,21 +924,68 @@ def _backtest_job_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "market": row["market"],
         "asset_class": row["asset_class"],
     }
+    request_payload = _decode_json_value(row.get("request_json"), {}) if include_full_result else {}
+    result_payload = _decode_json_value(row.get("result_json"), None)
     return {
         "id": row["id"],
         "algorithm_id": row["algorithm_id"],
         "dataset": dataset,
         "status": row["status"],
-        "request": _decode_json_value(row.get("request_json"), {}),
+        "request": request_payload,
         "progress_pct": float(row.get("progress_pct") or 0),
         "progress_message": row.get("progress_message") or "",
-        "result": _decode_json_value(row.get("result_json"), None),
+        "result": result_payload if include_full_result else _build_backtest_result_summary(result_payload),
         "error": row.get("error_text"),
         "created_algorithm_slug": row.get("created_algorithm_slug"),
         "created_at": _serialize_datetime(row.get("created_at")),
         "started_at": _serialize_datetime(row.get("started_at")),
         "completed_at": _serialize_datetime(row.get("completed_at")),
         "updated_at": _serialize_datetime(row.get("updated_at")),
+    }
+
+
+def _build_backtest_result_summary(result: Any) -> dict[str, Any] | None:
+    if not isinstance(result, dict):
+        return None
+
+    best_result = result.get("best_result")
+    if not isinstance(best_result, dict):
+        return None
+
+    summary_best_result = {
+        "parameters": dict(best_result.get("parameters") or {}),
+        "metrics": dict(best_result.get("metrics") or {}),
+        "train_metrics": dict(best_result.get("train_metrics") or {}),
+        "test_metrics": dict(best_result.get("test_metrics") or {}),
+    }
+
+    for key in ("visualization", "train_visualization", "test_visualization"):
+        summary_visualization = _summarize_backtest_visualization(best_result.get(key))
+        if summary_visualization is not None:
+            summary_best_result[key] = summary_visualization
+
+    return {"best_result": summary_best_result}
+
+
+def _summarize_backtest_visualization(visualization: Any) -> dict[str, Any] | None:
+    if not isinstance(visualization, dict):
+        return None
+
+    trades = visualization.get("trades")
+    if not isinstance(trades, list) or not trades:
+        return None
+
+    return {
+        "trades": [_summarize_backtest_trade(trade) for trade in trades if isinstance(trade, dict)],
+    }
+
+
+def _summarize_backtest_trade(trade: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "entry_timestamp": trade.get("entry_timestamp"),
+        "exit_timestamp": trade.get("exit_timestamp"),
+        "return_pct": trade.get("return_pct"),
+        "net_pnl": trade.get("net_pnl"),
     }
 
 

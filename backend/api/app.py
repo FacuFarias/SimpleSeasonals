@@ -31,6 +31,7 @@ from backend.backtesting_python.download_yahoo_ohlcv import (
 from backend.integrations.notifications import TelegramNotifier
 from backend.persistence.database import (
     capture_custom_algorithm_optimization,
+    create_compound_strategy,
     create_custom_algorithm,
     create_telegram_chat,
     delete_backtest_job,
@@ -42,9 +43,12 @@ from backend.persistence.database import (
     init_db,
     list_algorithms,
     list_backtest_jobs,
+    list_compound_strategies,
     list_signals,
     save_telegram_settings,
+    set_algorithm_compound_enabled,
     set_algorithm_enabled,
+    update_compound_strategy,
     update_custom_algorithm,
     update_telegram_chat,
 )
@@ -141,6 +145,7 @@ BINANCE_MARKET_CHOICES = [
     {"id": "futures-cm", "label": "Futures CM"},
 ]
 def list_chart_datasets() -> list[dict[str, str]]:
+    metadata_store = read_batch_metadata_store()
     datasets: list[dict[str, str]] = []
     for spec in CHART_DATA_DIRECTORIES:
         directory = Path(spec["directory"])
@@ -153,6 +158,8 @@ def list_chart_datasets() -> list[dict[str, str]]:
             symbol = parts[0].upper()
             timeframe = parts[1].lower()
             market = "_".join(parts[2:]).lower()
+            relative_path = to_relative_project_path(csv_path)
+            metadata = metadata_store.get(relative_path, {})
             datasets.append(
                 {
                     "id": f"{spec['source']}:{csv_path.stem}",
@@ -161,6 +168,7 @@ def list_chart_datasets() -> list[dict[str, str]]:
                     "timeframe": timeframe,
                     "market": market,
                     "asset_class": str(spec["asset_class"]),
+                    "tags": normalize_batch_tags(metadata.get("tags", [])),
                 }
             )
     datasets.sort(key=lambda item: (item["asset_class"], item["symbol"], item["timeframe"], item["market"]))
@@ -215,6 +223,8 @@ def load_chart_dataset(dataset_id: str) -> dict[str, object] | None:
 
 def parse_iso_timestamp(value: str) -> datetime:
     normalized = value.strip()
+    if normalized and "T" not in normalized and "+" not in normalized and not normalized.endswith("Z"):
+        normalized = f"{normalized}T00:00:00+00:00"
     if "+" not in normalized and normalized.count(" ") >= 1:
         normalized = normalized.replace(" ", "+", 1)
     if normalized.endswith("Z"):
@@ -1222,13 +1232,52 @@ def create_app() -> Flask:
     def algorithms() -> tuple:
         return jsonify(list_algorithms(DATABASE_URL))
 
+    @app.get("/api/compound-strategies")
+    def compound_strategies() -> tuple:
+        return jsonify(list_compound_strategies(DATABASE_URL))
+
+    @app.post("/api/compound-strategies")
+    def create_compound_strategy_endpoint() -> tuple:
+        payload = request.get_json(silent=True) or {}
+        try:
+            strategy = create_compound_strategy(
+                DATABASE_URL,
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                algorithm_slugs=list(payload.get("algorithm_slugs") or []),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(strategy), 201
+
+    @app.put("/api/compound-strategies/<slug>")
+    def update_compound_strategy_endpoint(slug: str) -> tuple:
+        payload = request.get_json(silent=True) or {}
+        try:
+            strategy = update_compound_strategy(
+                DATABASE_URL,
+                slug=slug,
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                algorithm_slugs=list(payload.get("algorithm_slugs") or []),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if strategy is None:
+            return jsonify({"error": "Compound strategy not found"}), 404
+        return jsonify(strategy)
+
     @app.patch("/api/algorithms/<slug>")
     def update_algorithm(slug: str) -> tuple:
         payload = request.get_json(silent=True) or {}
-        if "enabled" not in payload:
-            return jsonify({"error": "Field 'enabled' is required"}), 400
+        if "enabled" not in payload and "compound_enabled" not in payload:
+            return jsonify({"error": "Field 'enabled' or 'compound_enabled' is required"}), 400
         try:
-            algorithm = set_algorithm_enabled(DATABASE_URL, slug, bool(payload["enabled"]))
+            algorithm = None
+            if "compound_enabled" in payload:
+                algorithm = set_algorithm_compound_enabled(DATABASE_URL, slug, bool(payload["compound_enabled"]))
+            if "enabled" in payload:
+                algorithm = set_algorithm_enabled(DATABASE_URL, slug, bool(payload["enabled"]))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         if algorithm is None:
@@ -1396,6 +1445,7 @@ def create_app() -> Flask:
             {
                 "algorithms": list_backtest_algorithms(DATABASE_URL),
                 "datasets": list_chart_datasets(),
+                "tags": read_batch_tag_registry(),
                 "max_combinations": MAX_BACKTEST_COMBINATIONS,
             }
         )
@@ -1535,7 +1585,16 @@ def create_app() -> Flask:
 
     @app.get("/api/backtests/jobs")
     def backtest_jobs() -> tuple:
-        return jsonify(list_backtest_jobs(DATABASE_URL))
+        raw_limit = str(request.args.get("limit") or "").strip()
+        raw_detail = str(request.args.get("detail") or request.args.get("include_result") or "").strip().lower()
+        limit = 200
+        if raw_limit:
+            try:
+                limit = max(1, min(1000, int(raw_limit)))
+            except ValueError:
+                return jsonify({"error": "limit invalido"}), 400
+        include_full_result = raw_detail in {"1", "true", "full", "detail"}
+        return jsonify(list_backtest_jobs(DATABASE_URL, limit=limit, include_full_result=include_full_result))
 
     @app.get("/api/backtests/jobs/<job_id>")
     def backtest_job_detail(job_id: str) -> tuple:

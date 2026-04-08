@@ -33,9 +33,12 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   const [parameterConfig, setParameterConfig] = useState({})
   const [selectedJobId, setSelectedJobId] = useState('')
   const [selectedJob, setSelectedJob] = useState(null)
+  const [selectedJobLoading, setSelectedJobLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [promoting, setPromoting] = useState(false)
   const [togglingAlerts, setTogglingAlerts] = useState(false)
+  const [togglingCompoundAvailabilityId, setTogglingCompoundAvailabilityId] = useState('')
+  const [togglingSavedAlertId, setTogglingSavedAlertId] = useState('')
   const [deletingTemporalityId, setDeletingTemporalityId] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
   const [onlySelectedAssetJobs, setOnlySelectedAssetJobs] = useState(false)
@@ -52,6 +55,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   const [resolvingBestPair, setResolvingBestPair] = useState(false)
   const [bestPairProgressPct, setBestPairProgressPct] = useState(0)
   const [displayedTradesPreview, setDisplayedTradesPreview] = useState([])
+  const [restoringJob, setRestoringJob] = useState(false)
 
   const assetOptions = useMemo(() => {
     const byKey = new Map()
@@ -121,8 +125,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     : assetDatasets
 
   const previewSegments = useMemo(
-    () => buildDatasetPreviewSegments(previewDatasetCandles),
-    [previewDatasetCandles],
+    () => buildDatasetPreviewSegments(previewDatasetCandles, selectedAlgorithm?.optimization_summary?.metrics || null),
+    [previewDatasetCandles, selectedAlgorithm],
   )
 
   const canLaunchPreviewBacktest = useMemo(
@@ -220,8 +224,9 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   }, [catalog.datasets, datasetOptions, selectedAlgorithm, selectedDatasetId])
 
   useEffect(() => {
-    if (savedTemporalities.length || !selectedDatasetId) {
+    if (!selectedDatasetId) {
       setPreviewDatasetCandles([])
+      setPreviewLoading(false)
       return
     }
     let cancelled = false
@@ -249,7 +254,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     return () => {
       cancelled = true
     }
-  }, [savedTemporalities.length, selectedDatasetId])
+  }, [selectedDatasetId])
 
   useEffect(() => {
     if (!initialSelection || !catalog.algorithms.length || !catalog.datasets.length) {
@@ -275,12 +280,18 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   useEffect(() => {
     if (!selectedJobId) {
       setSelectedJob(null)
+      setSelectedJobLoading(false)
       return
     }
     let cancelled = false
     let timerId = 0
+    let isFirstSync = true
 
     async function syncJob() {
+      if (!cancelled && isFirstSync) {
+        setSelectedJobLoading(true)
+        setSelectedJob(null)
+      }
       try {
         const job = await fetchBacktestJob(selectedJobId)
         if (cancelled) {
@@ -295,6 +306,11 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         if (!cancelled) {
           setError(loadError.message)
         }
+      } finally {
+        if (!cancelled) {
+          setSelectedJobLoading(false)
+        }
+        isFirstSync = false
       }
     }
 
@@ -308,11 +324,11 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   }, [selectedJobId])
 
   const matchingTemporalityJobs = useMemo(() => {
-    if (!selectedAlgorithmId) {
+    if (!selectedAlgorithm) {
       return []
     }
-    return jobs.filter((job) => job.algorithm_id === selectedAlgorithmId)
-  }, [jobs, selectedAlgorithmId])
+    return jobs.filter((job) => isSameAlgorithmFamily(selectedAlgorithm, job))
+  }, [jobs, selectedAlgorithm])
 
   useEffect(() => {
     if (!selectedAlgorithmId) {
@@ -325,6 +341,51 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       || null
     setSelectedJobId(preferredJob?.id || '')
   }, [selectedAlgorithmId, matchingTemporalityJobs])
+
+  useEffect(() => {
+    const hasCompletedMatchingJob = matchingTemporalityJobs.some((job) => job.status === 'completed')
+    if (!selectedAlgorithmId || !selectedDatasetId || !selectedAlgorithm || hasCompletedMatchingJob || restoringJob) {
+      return
+    }
+    if (!selectedAlgorithm.parameters?.length) {
+      return
+    }
+    const referenceValues = selectedAlgorithm.base_params?.best_parameters || selectedAlgorithm.base_params || null
+    if (!referenceValues || typeof referenceValues !== 'object') {
+      return
+    }
+
+    let cancelled = false
+
+    async function restoreMissingJob() {
+      setRestoringJob(true)
+      try {
+        const job = await createBacktestJob({
+          algorithm_id: selectedAlgorithmId,
+          dataset_id: selectedDatasetId,
+          parameters: buildReferenceJobParameters(selectedAlgorithm.parameters, referenceValues),
+        })
+        if (cancelled) {
+          return
+        }
+        setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
+        setSelectedJobId(job.id)
+      } catch (restoreError) {
+        if (!cancelled) {
+          setError(restoreError.message)
+        }
+      } finally {
+        if (!cancelled) {
+          setRestoringJob(false)
+        }
+      }
+    }
+
+    restoreMissingJob()
+    return () => {
+      cancelled = true
+    }
+  }, [matchingTemporalityJobs, restoringJob, selectedAlgorithm, selectedAlgorithmId, selectedDatasetId])
 
   async function loadInitialState(preferredSelection = null) {
     setCatalogLoading(true)
@@ -514,6 +575,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     if (!selectedAlgorithm?.id) {
       return
     }
+    if (!selectedAlgorithm.compound_enabled) {
+      pushToast('La temporalidad debe estar habilitada para poder activar notificaciones.', 'error')
+      return
+    }
     const nextEnabled = !Boolean(selectedAlgorithm.enabled)
     setTogglingAlerts(true)
     try {
@@ -526,6 +591,52 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       pushToast(`No se pudo actualizar las alertas: ${toggleError.message}`, 'error')
     } finally {
       setTogglingAlerts(false)
+    }
+  }
+
+  async function handleToggleSavedTemporalityAlerts(algorithm) {
+    const algorithmId = String(algorithm?.id || '').trim()
+    if (!algorithmId) {
+      return
+    }
+    if (!algorithm?.compound_enabled) {
+      pushToast('La temporalidad debe estar habilitada para poder activar notificaciones.', 'error')
+      return
+    }
+
+    const nextEnabled = !Boolean(algorithm.enabled)
+    setTogglingSavedAlertId(algorithmId)
+    try {
+      await toggleAlgorithm(algorithmId, nextEnabled)
+      const algorithmsPayload = await fetchAlgorithms()
+      setCatalog((current) => mergeBacktestCatalog(current, algorithmsPayload))
+      pushToast(nextEnabled ? 'Alertas activadas para la temporalidad.' : 'Alertas desactivadas para la temporalidad.', 'success')
+      await onAlgorithmSaved?.()
+    } catch (toggleError) {
+      pushToast(`No se pudo actualizar las alertas: ${toggleError.message}`, 'error')
+    } finally {
+      setTogglingSavedAlertId('')
+    }
+  }
+
+  async function handleToggleSavedTemporalityCompoundAvailability(algorithm) {
+    const algorithmId = String(algorithm?.id || '').trim()
+    if (!algorithmId) {
+      return
+    }
+
+    const nextCompoundEnabled = !Boolean(algorithm.compound_enabled)
+    setTogglingCompoundAvailabilityId(algorithmId)
+    try {
+      await toggleAlgorithm(algorithmId, { compound_enabled: nextCompoundEnabled })
+      const algorithmsPayload = await fetchAlgorithms()
+      setCatalog((current) => mergeBacktestCatalog(current, algorithmsPayload))
+      pushToast(nextCompoundEnabled ? 'Temporalidad habilitada para estrategias compuestas.' : 'Temporalidad deshabilitada para estrategias compuestas y alertas.', 'success')
+      await onAlgorithmSaved?.()
+    } catch (toggleError) {
+      pushToast(`No se pudo actualizar la habilitacion: ${toggleError.message}`, 'error')
+    } finally {
+      setTogglingCompoundAvailabilityId('')
     }
   }
 
@@ -640,8 +751,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   )
 
   const bestReferenceJob = useMemo(
-    () => findBestReferenceJob(jobs, selectedAlgorithmId, selectedDatasetId),
-    [jobs, selectedAlgorithmId, selectedDatasetId],
+    () => findBestReferenceJob(jobs, selectedAlgorithm, selectedDatasetId),
+    [jobs, selectedAlgorithm, selectedDatasetId],
   )
 
   const visibleJobs = useMemo(() => {
@@ -651,9 +762,19 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     return jobs.filter((job) => job.dataset?.symbol === selectedDataset.symbol)
   }, [jobs, onlySelectedAssetJobs, selectedDataset])
 
+  const loadingOverlayLabel = catalogLoading || jobsLoading
+    ? 'Buscando informacion seasonal...'
+    : selectedJobLoading
+      ? 'Cargando detalle del backtest...'
+      : previewLoading
+        ? 'Cargando grafico del activo...'
+        : ''
+
+  const showLoadingOverlay = Boolean(loadingOverlayLabel)
+
   const bestReferenceParameters = useMemo(
-    () => bestReferenceJob?.result?.best_result?.parameters || {},
-    [bestReferenceJob],
+    () => bestReferenceJob?.result?.best_result?.parameters || selectedAlgorithm?.base_params?.best_parameters || selectedAlgorithm?.base_params || {},
+    [bestReferenceJob, selectedAlgorithm],
   )
 
   const estimatedCombinations = useMemo(() => {
@@ -695,68 +816,12 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     [draftingManualTemporality, selectedAlgorithm, selectedJob],
   )
 
-  const activeMetrics = useMemo(
-    () => resolvePrimaryMetrics(selectedJob),
-    [selectedJob],
-  )
-
-  const seasonalsDashboardStats = useMemo(
-    () => ([
-      {
-        label: 'NET',
-        value: formatMetric(activeMetrics.net_profit_pct, '%'),
-        tone: resolveMetricTone(activeMetrics.net_profit_pct),
-      },
-      {
-        label: 'DD',
-        value: formatMetric(activeMetrics.max_drawdown_pct, '%'),
-        tone: 'drawdown',
-      },
-      {
-        label: 'PF',
-        value: formatMetric(activeMetrics.profit_factor),
-        tone: 'neutral',
-      },
-      {
-        label: 'TRADES',
-        value: formatMetric(activeMetrics.total_trades, '', 0),
-        tone: 'neutral',
-      },
-      {
-        label: 'TEMP',
-        value: String(savedTemporalities.length).padStart(2, '0'),
-        tone: savedTemporalities.length ? 'profit' : 'neutral',
-      },
-      {
-        label: 'RUNS',
-        value: String(selectedAlgorithmId ? matchingTemporalityJobs.length : jobs.length).padStart(2, '0'),
-        tone: 'info',
-      },
-    ]),
-    [activeMetrics, jobs.length, matchingTemporalityJobs.length, savedTemporalities.length, selectedAlgorithmId],
-  )
-
   const dashboardSummary = useMemo(() => {
-    const currentFocus = selectedAlgorithm?.name
-      ? `Temporalidad activa ${selectedAlgorithm.name}`
-      : selectedAssetOption?.label
-        ? `Modo preview sobre ${selectedAssetOption.label}`
-        : 'Monitor estacional listo para exploracion'
-
-    if (selectedJob?.status === 'running') {
-      return `${currentFocus}. El backtest sigue ejecutandose y la vista se sincroniza en tiempo real.`
+    if (selectedAssetOption?.label) {
+      return `Explora temporalidades, revisa ventanas históricas y guarda configuraciones para ${selectedAssetOption.label}.`
     }
-
-    if (selectedJob?.status === 'completed') {
-      return `${currentFocus}. Ultima corrida completada sobre ${selectedDataset?.label || selectedAssetOption?.label || 'el dataset actual'} con metricas cargadas en el radar central.`
-    }
-
-    if (previewSegments) {
-      return `${currentFocus}. Puedes marcar una ventana manual en el grafico, probar mejores pares y guardar una seasonal sin salir del tablero.`
-    }
-
-    return `${currentFocus}. Selecciona activo, configura parametros y dispara nuevas corridas desde el panel lateral.`
-  }, [previewSegments, selectedAlgorithm, selectedAssetOption, selectedDataset, selectedJob])
+    return 'Explora temporalidades, revisa ventanas históricas y guarda configuraciones desde el panel lateral.'
+  }, [selectedAssetOption])
 
   function handleDisplayedTradesChange(nextTrades) {
     setDisplayedTradesPreview((current) => {
@@ -872,34 +937,23 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   }
 
   return (
-    <section className="panel backtesting-panel">
+    <section className="panel backtesting-panel loading-surface">
+      {showLoadingOverlay ? <LoadingWheelOverlay label={loadingOverlayLabel} /> : null}
       {error ? <p className="runtime-error is-visible">{error}</p> : null}
 
       <div className={`backtesting-layout ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
         <div className="backtesting-main-column">
-          <section className="strategy-report-panel backtesting-selection-panel backtesting-command-panel">
-            <div className="backtesting-command-grid">
-              <div className="backtesting-command-main">
-                <div className="backtesting-command-copyblock">
-                  <p className="section-kicker">Seasonals / control deck</p>
-                  <div className="backtesting-command-title-row">
-                    <h2>{selectedAlgorithm?.name || selectedAssetOption?.symbol ? `${selectedAlgorithm?.name || selectedAssetOption?.symbol} dashboard` : 'Seasonals dashboard'}</h2>
-                    {selectedJob ? <span className={`badge ${resolveJobTone(selectedJob.status)}`}>{selectedJob.status}</span> : previewSegments ? <span className="badge neutral">preview</span> : <span className="badge neutral">idle</span>}
-                  </div>
-                  <p className="backtesting-command-description">{dashboardSummary}</p>
-                </div>
-
-                <div className="backtesting-command-meta">
-                  <MetaPill label="Activo" value={selectedAlgorithm?.symbol || selectedDataset?.symbol || '--'} />
-                  <MetaPill label="Temporalidad" value={selectedAlgorithm?.name || 'Preview manual'} />
-                  <MetaPill label="Mercado" value={selectedDataset?.market || selectedAssetOption?.market || '--'} />
-                  <MetaPill label="Ligado" value={lockedDatasetId ? 'Si' : 'No'} tone={lockedDatasetId ? 'success' : 'neutral'} />
+          <section className="strategy-report-panel backtesting-selection-panel seasonals-mono-grid-shell">
+            <div className="seasonals-mono-grid-hero">
+              <div className="seasonals-mono-grid-copy">
+                <div className="seasonals-mono-grid-title-row">
+                  <h2>Seasonals</h2>
                 </div>
               </div>
 
-              <div className="backtesting-command-side">
-                <div className="backtesting-command-toolbar">
-                  <label className="chart-control select-control backtesting-header-select backtesting-command-search">
+              <div className="seasonals-mono-grid-controls">
+                <div className="seasonals-mono-grid-toolbar">
+                  <label className="chart-control select-control backtesting-header-select seasonals-mono-grid-search">
                     <span>Activo</span>
                     <div className={`asset-search-combobox ${assetSearchOpen ? 'is-open' : ''}`}>
                       <div className="asset-search-field-shell">
@@ -949,72 +1003,57 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                       ) : null}
                     </div>
                   </label>
-
-                  <button
-                    className="icon-button backtesting-command-refresh"
-                    type="button"
-                    onClick={() => loadInitialState({
-                      assetKey: selectedAssetKey,
-                      algorithmId: selectedAlgorithmId,
-                      datasetId: selectedDatasetId,
-                      jobId: selectedJobId,
-                    })}
-                    aria-label="Actualizar seasonals"
-                  >
-                    <RefreshGlyph />
-                  </button>
                 </div>
-
-                <div className="backtesting-command-stats" aria-label="Metricas rapidas de seasonals">
-                  {seasonalsDashboardStats.map((item) => (
-                    <DashboardTelemetry key={item.label} label={item.label} value={item.value} tone={item.tone} />
-                  ))}
-                </div>
-
-                {(catalogLoading || jobsLoading) ? <span className="badge neutral backtesting-command-loading">Cargando catalogo</span> : null}
               </div>
             </div>
           </section>
 
-          <section className="strategy-report-panel backtest-result-panel">
+          <section className="strategy-report-panel backtest-result-panel seasonals-radar-panel">
             <div className="panel-header compact">
               <div className="panel-header-title-with-action">
                 <h2>Radar estacional</h2>
                 <button
-                  className="ghost-button compact-action-button"
+                  className="ghost-button compact-action-button seasonals-toolbar-button is-new"
                   type="button"
                   onClick={() => {
                     setDraftingManualTemporality(true)
                     setManualSelectionRequestId((current) => current + 1)
                   }}
+                  aria-label="Nueva temporalidad"
+                  title="Nueva temporalidad"
                 >
-                  Nuevo
+                  <span aria-hidden="true">+</span>
                 </button>
                 <button
-                  className="primary-button compact-action-button"
+                  className="primary-button compact-action-button seasonals-toolbar-button is-save"
                   type="button"
                   onClick={handleOpenSaveModal}
                   disabled={!manualSelectionPeriod || !selectedDataset || savingManualTemporality}
+                  aria-label="Guardar temporalidad"
+                  title="Guardar temporalidad"
                 >
-                  Guardar
+                  <DiskGlyph />
                 </button>
                 <button
-                  className={`${selectedAlgorithm?.enabled ? 'ghost-button' : 'primary-button'} compact-action-button`}
+                  className={`${selectedAlgorithm?.enabled ? 'ghost-button' : 'primary-button'} compact-action-button seasonals-toolbar-button is-alerts ${selectedAlgorithm?.enabled ? 'is-enabled' : ''}`}
                   type="button"
                   onClick={handleToggleAlerts}
                   disabled={!selectedAlgorithm?.id || togglingAlerts}
+                  aria-label={selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
+                  title={selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
                 >
-                  {togglingAlerts ? 'Actualizando...' : selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
+                  <BellGlyph />
                 </button>
               </div>
-              {selectedJob ? <span className={`badge ${resolveJobTone(selectedJob.status)}`}>{selectedJob.status}</span> : previewSegments ? <span className="badge neutral">preview</span> : null}
             </div>
 
             {selectedJob ? (
               <>
-                <div className="progress-track" aria-hidden="true">
-                  <div className="progress-bar" style={{ width: `${Math.max(0, Math.min(100, Number(selectedJob.progress_pct || 0)))}%` }} />
-                </div>
+                {selectedJob.status === 'pending' || selectedJob.status === 'running' ? (
+                  <div className="progress-track" aria-hidden="true">
+                    <div className="progress-bar" style={{ width: `${Math.max(0, Math.min(100, Number(selectedJob.progress_pct || 0)))}%` }} />
+                  </div>
+                ) : null}
                 {selectedJob.status !== 'completed' ? <p className="progress-copy">{selectedJob.progress_message || 'Sin actividad registrada.'}</p> : null}
                 {selectedJob.error ? <p className="runtime-error is-visible">{selectedJob.error}</p> : null}
 
@@ -1035,16 +1074,21 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                       />
                     ) : null}
 
-                    <div className="form-actions">
-                      <button className="primary-button" type="button" onClick={handlePromote} disabled={!canPromote || promoting}>
-                        {promoting ? 'Guardando...' : 'Guardar para alertas'}
-                      </button>
-                      {selectedJob.created_algorithm_slug ? <span className="badge success">Guardado como {selectedJob.created_algorithm_slug}</span> : null}
-                      {selectedJob.dataset?.asset_class !== 'crypto' ? <span className="badge neutral">Solo crypto puede ir al runtime actual</span> : null}
-                    </div>
-
                     <TopResultsTable rows={selectedJob.result.top_results || []} />
                   </>
+                ) : previewSegments ? (
+                  <BacktestVisualization
+                    segments={previewSegments}
+                    defaultSegment="full"
+                    seasonalVisualization={activeSeasonalVisualization}
+                    layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
+                    manualSelectionRequestId={manualSelectionRequestId}
+                    onManualPeriodChange={setManualSelectionPeriod}
+                    onDisplayedTradesChange={handleDisplayedTradesChange}
+                    onBestPairRequest={handleResolveBestPair}
+                    bestPairLoading={resolvingBestPair}
+                    bestPairProgressPct={bestPairProgressPct}
+                  />
                 ) : (
                   <p className="empty-copy">Selecciona un job terminado para ver sus metricas.</p>
                 )}
@@ -1056,7 +1100,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                 <BacktestVisualization
                   segments={previewSegments}
                   defaultSegment="full"
-                  seasonalVisualization={null}
+                  seasonalVisualization={activeSeasonalVisualization}
                   layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
                   manualSelectionRequestId={manualSelectionRequestId}
                   onManualPeriodChange={setManualSelectionPeriod}
@@ -1066,7 +1110,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                   bestPairProgressPct={bestPairProgressPct}
                 />
                 <div className="form-actions">
-                  <span className="badge info">No hay temporalidades guardadas para este activo todavia. Puedes crear una desde este grafico.</span>
+                  <span className="badge info">{selectedAlgorithmId ? (restoringJob ? 'Reconstruyendo el resultado guardado para mostrar metricas y operaciones...' : 'No hay jobs historicos para esta temporalidad. Se muestra el grafico base mientras se reconstruye el resultado.') : 'No hay temporalidades guardadas para este activo todavia. Puedes crear una desde este grafico.'}</span>
                 </div>
               </>
             ) : (
@@ -1088,7 +1132,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         </div>
 
         <aside className={`backtesting-sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`}>
-          <section className="strategy-report-panel backtesting-side-panel">
+          <section className="strategy-report-panel backtesting-side-panel seasonals-sidebar-panel">
             <div className="panel-header compact">
               <h2>{sidebarTab === 'saved' ? 'Temporalidades' : sidebarTab === 'config' ? 'Config' : 'Historial'}</h2>
               <div className="view-switch seasonals-sidebar-tabs" role="tablist" aria-label="Panel de seasonals">
@@ -1113,12 +1157,16 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                       className={`saved-temporality-item ${selectedAlgorithmId === algorithm.id && !draftingManualTemporality ? 'active' : ''}`}
                       onClick={() => {
                         setDraftingManualTemporality(false)
+                        setSelectedJobId('')
+                        setSelectedJob(null)
                         setSelectedAlgorithmId(algorithm.id)
                       }}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault()
                           setDraftingManualTemporality(false)
+                          setSelectedJobId('')
+                          setSelectedJob(null)
                           setSelectedAlgorithmId(algorithm.id)
                         }
                       }}
@@ -1128,9 +1176,32 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                       <div className="saved-temporality-item-head">
                         <strong>{algorithm.name}</strong>
                         <div className="saved-temporality-item-actions">
-                          <span className={`saved-temporality-status ${algorithm.enabled ? 'is-enabled' : 'is-disabled'}`}>
-                            {algorithm.enabled ? 'Activa' : 'Inactiva'}
-                          </span>
+                          <button
+                            type="button"
+                            className={`saved-temporality-status is-button ${algorithm.enabled ? 'is-enabled' : 'is-disabled'}`}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              handleToggleSavedTemporalityAlerts(algorithm)
+                            }}
+                            disabled={togglingSavedAlertId === algorithm.id}
+                            title={algorithm.compound_enabled ? 'Alternar notificaciones' : 'Habilita la temporalidad para poder activar notificaciones'}
+                          >
+                            {togglingSavedAlertId === algorithm.id ? '...' : algorithm.enabled ? 'Activa' : 'Inactiva'}
+                          </button>
+                          <button
+                            type="button"
+                            className={`saved-temporality-status is-button ${algorithm.compound_enabled ? 'is-enabled' : 'is-disabled'}`}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              handleToggleSavedTemporalityCompoundAvailability(algorithm)
+                            }}
+                            disabled={togglingCompoundAvailabilityId === algorithm.id}
+                            title="Alternar visibilidad en estrategias compuestas"
+                          >
+                            {togglingCompoundAvailabilityId === algorithm.id ? '...' : algorithm.compound_enabled ? 'Habilitada' : 'Deshabilitada'}
+                          </button>
                           <button
                             type="button"
                             className="saved-temporality-delete"
@@ -1682,6 +1753,13 @@ function buildBestPairTemporalityPayload({ name, dataset, baseParams, result }) 
     take_profit_end_day: Number(result?.period?.end?.day || 0),
   }
 
+  delete nextParams.entry_month
+  delete nextParams.entry_day
+  delete nextParams.take_profit_month
+  delete nextParams.take_profit_day
+  delete nextParams.stop_loss_month
+  delete nextParams.stop_loss_day
+
   return {
     name,
     description: `${name} sobre ${dataset.symbol} ${dataset.timeframe}. Entrada ${formatMonthDayLabel(result?.period?.start)} y salida ${formatMonthDayLabel(result?.period?.end)}.`,
@@ -1828,10 +1906,52 @@ function isJobDeletable(status) {
   return status === 'completed' || status === 'failed'
 }
 
-function findBestReferenceJob(jobs, algorithmId, datasetId) {
+function findBestReferenceJob(jobs, algorithm, datasetId) {
   return jobs
-    .filter((job) => job.algorithm_id === algorithmId && job.dataset?.id === datasetId && job.status === 'completed' && job.result?.best_result?.parameters)
+    .filter((job) => isSameAlgorithmFamily(algorithm, job) && job.dataset?.id === datasetId && job.status === 'completed' && job.result?.best_result?.parameters)
     .sort((left, right) => resolveJobProfit(right) - resolveJobProfit(left))[0] || null
+}
+
+function isSameAlgorithmFamily(algorithm, job) {
+  if (!algorithm || !job) {
+    return false
+  }
+
+  const algorithmId = String(algorithm.id || '').trim()
+  const jobAlgorithmId = String(job.algorithm_id || '').trim()
+  if (algorithmId && jobAlgorithmId && algorithmId === jobAlgorithmId) {
+    return true
+  }
+
+  const algorithmKey = normalizeAlgorithmFamilyKey(algorithmId)
+  const jobKey = normalizeAlgorithmFamilyKey(jobAlgorithmId)
+  if (!algorithmKey || !jobKey || algorithmKey !== jobKey) {
+    return false
+  }
+
+  const algorithmDatasetId = String(algorithm.bound_dataset_id || '').trim()
+  const jobDatasetId = String(job.dataset?.id || '').trim()
+  if (algorithmDatasetId && jobDatasetId) {
+    return algorithmDatasetId === jobDatasetId
+  }
+
+  const algorithmSymbol = String(algorithm.symbol || '').trim().toUpperCase()
+  const algorithmMarket = String(algorithm.market || '').trim().toLowerCase()
+  const jobSymbol = String(job.dataset?.symbol || '').trim().toUpperCase()
+  const jobMarket = String(job.dataset?.market || '').trim().toLowerCase()
+
+  if (algorithmSymbol && jobSymbol && algorithmSymbol !== jobSymbol) {
+    return false
+  }
+  if (algorithmMarket && jobMarket && algorithmMarket !== jobMarket) {
+    return false
+  }
+
+  return true
+}
+
+function normalizeAlgorithmFamilyKey(value) {
+  return String(value || '').trim().toLowerCase().replace(/-\d{14}$/, '')
 }
 
 function resolveJobProfit(job) {
@@ -1958,7 +2078,7 @@ function buildVisualizationSegments(bestResult) {
   return Object.keys(segments).length ? segments : null
 }
 
-function buildDatasetPreviewSegments(candles) {
+function buildDatasetPreviewSegments(candles, metrics = null) {
   if (!Array.isArray(candles) || !candles.length) {
     return null
   }
@@ -1967,9 +2087,30 @@ function buildDatasetPreviewSegments(candles) {
       candles,
       trades: [],
       equity_curve: [],
-      metrics: {},
+      metrics: metrics || {},
     },
   }
+}
+
+function LoadingWheelOverlay({ label }) {
+  return (
+    <div className="loading-wheel-overlay" role="status" aria-live="polite" aria-label={label}>
+      <div className="loading-wheel-card">
+        <span className="loading-wheel-spinner best-pair-spinner" aria-hidden="true" />
+        <span>{label}</span>
+      </div>
+    </div>
+  )
+}
+
+function buildReferenceJobParameters(parameters, referenceValues) {
+  return (parameters || []).reduce((accumulator, parameter) => {
+    accumulator[parameter.name] = {
+      mode: 'fixed',
+      value: referenceValues?.[parameter.name] ?? parameter.default,
+    }
+    return accumulator
+  }, {})
 }
 
 function formatReferenceValue(value) {
@@ -2029,28 +2170,11 @@ function resolveParameterGroup(name) {
   return 'other'
 }
 
-function resolvePrimaryMetrics(job) {
-  const bestResult = job?.result?.best_result || null
-  if (!bestResult) {
-    return {}
-  }
-  return bestResult.test_metrics || bestResult.metrics || bestResult.train_metrics || {}
-}
-
 function SummaryCard({ label, value, tone = 'neutral' }) {
   return (
     <article className={`chart-summary-card ${tone}`}>
       <span>{label}</span>
       <strong>{value}</strong>
-    </article>
-  )
-}
-
-function DashboardTelemetry({ label, value, tone = 'neutral' }) {
-  return (
-    <article className={`backtesting-telemetry ${tone}`}>
-      <span className="backtesting-telemetry-label">{label}</span>
-      <strong className="backtesting-telemetry-value">{value}</strong>
     </article>
   )
 }
@@ -2159,6 +2283,25 @@ function RefreshGlyph() {
     <svg viewBox="0 0 24 24" aria-hidden="true" className="refresh-icon">
       <path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
       <path d="M20 4v6h-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function DiskGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="seasonals-action-icon">
+      <path d="M5 4h11l3 3v13H5z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+      <path d="M8 4v6h7V4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+      <path d="M8 17h8" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function BellGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="seasonals-action-icon">
+      <path d="M12 4a4 4 0 0 1 4 4v2.4c0 1 .32 1.98.91 2.79L18 15H6l1.09-1.81A5.4 5.4 0 0 0 8 10.4V8a4 4 0 0 1 4-4Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+      <path d="M10 18a2 2 0 0 0 4 0" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
     </svg>
   )
 }

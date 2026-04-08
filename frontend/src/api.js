@@ -15,11 +15,34 @@ export function fetchAlgorithms() {
   return request('/api/algorithms')
 }
 
-export function toggleAlgorithm(slug, enabled) {
+export function fetchCompoundStrategies() {
+  return request('/api/compound-strategies')
+}
+
+export function createCompoundStrategy(payload) {
+  return request('/api/compound-strategies', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateCompoundStrategy(slug, payload) {
+  return request(`/api/compound-strategies/${slug}`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function toggleAlgorithm(slug, enabledOrPayload) {
+  const payload = enabledOrPayload && typeof enabledOrPayload === 'object'
+    ? enabledOrPayload
+    : { enabled: enabledOrPayload }
   return request(`/api/algorithms/${slug}`, {
     method: 'PATCH',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ enabled }),
+    body: JSON.stringify(payload),
   })
 }
 
@@ -196,8 +219,12 @@ export function downloadBinanceBatch(payload) {
   })
 }
 
-export function fetchBacktestJobs() {
-  return request('/api/backtests/jobs')
+export function fetchBacktestJobs(limit = 200, options = {}) {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (options.detail) {
+    query.set('detail', 'full')
+  }
+  return request(`/api/backtests/jobs?${query.toString()}`)
 }
 
 export function fetchBacktestJob(jobId) {
