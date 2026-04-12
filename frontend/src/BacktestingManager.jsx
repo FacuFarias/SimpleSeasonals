@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useState } from 'react'
 import BacktestVisualization from './BacktestVisualization'
+import { usePlatformData } from './PlatformContext'
 import {
   createBacktestJob,
   createCustomAlgorithm,
@@ -18,7 +19,14 @@ import {
 } from './api'
 import { mergeBacktestCatalog, resolveSeasonalVisualization } from './backtestCatalog'
 
+const DEFAULT_WEIGHTED_AVERAGE_INTENSITY = 50
+const SEASONAL_TEST_ONLY_YEAR = 2026
+const STD_DEV_SCORE_WEIGHT = 0.75
+const INITIAL_SAVED_TEMPORALITIES_LIMIT = 24
+const SAVED_TEMPORALITIES_STEP = 16
+
 export default function BacktestingManager({ pushToast, onAlgorithmSaved, initialSelection = null }) {
+  const { t } = usePlatformData()
   const [catalog, setCatalog] = useState({ algorithms: [], datasets: [], max_combinations: 0 })
   const [catalogLoading, setCatalogLoading] = useState(true)
   const [jobsLoading, setJobsLoading] = useState(true)
@@ -27,7 +35,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   const [previewLoading, setPreviewLoading] = useState(false)
   const [selectedAssetKey, setSelectedAssetKey] = useState('')
   const [assetSearchQuery, setAssetSearchQuery] = useState('')
+  const deferredAssetSearchQuery = useDeferredValue(assetSearchQuery)
   const [assetSearchOpen, setAssetSearchOpen] = useState(false)
+  const [assetSourceFilter, setAssetSourceFilter] = useState('all')
+  const [assetTagFilter, setAssetTagFilter] = useState('all')
   const [selectedAlgorithmId, setSelectedAlgorithmId] = useState('')
   const [selectedDatasetId, setSelectedDatasetId] = useState('')
   const [parameterConfig, setParameterConfig] = useState({})
@@ -52,10 +63,14 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   const [savingManualTemporality, setSavingManualTemporality] = useState(false)
   const [draftingManualTemporality, setDraftingManualTemporality] = useState(false)
   const [previewConfig, setPreviewConfig] = useState(() => buildInitialPreviewConfig())
+  const [weightedAverageConfig, setWeightedAverageConfig] = useState(() => buildInitialWeightedAverageConfig())
+  const [scoreConfig, setScoreConfig] = useState(() => buildInitialScoreConfig())
   const [resolvingBestPair, setResolvingBestPair] = useState(false)
   const [bestPairProgressPct, setBestPairProgressPct] = useState(0)
   const [displayedTradesPreview, setDisplayedTradesPreview] = useState([])
+  const [visibleSeasonalCandles, setVisibleSeasonalCandles] = useState([])
   const [restoringJob, setRestoringJob] = useState(false)
+  const [savedTemporalitiesRenderCount, setSavedTemporalitiesRenderCount] = useState(INITIAL_SAVED_TEMPORALITIES_LIMIT)
 
   const assetOptions = useMemo(() => {
     const byKey = new Map()
@@ -63,19 +78,56 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       const symbol = String(dataset.symbol || '').trim()
       const market = String(dataset.market || '').trim()
       const key = `${symbol}::${market}`
-      if (!symbol || byKey.has(key)) {
+      const source = resolveDatasetSource(dataset)
+      const normalizedTags = Array.isArray(dataset.tags)
+        ? dataset.tags.map((tag) => String(tag || '').trim()).filter(Boolean)
+        : []
+      if (!symbol) {
         return
       }
+
+      const existing = byKey.get(key)
+      if (existing) {
+        normalizedTags.forEach((tag) => existing.tags.add(tag))
+        if (!existing.source && source) {
+          existing.source = source
+        }
+        return
+      }
+
       byKey.set(key, {
         key,
         symbol,
         market,
+        source,
         assetClass: String(dataset.asset_class || '').trim(),
         label: market ? `${symbol} · ${market}` : symbol,
+        tags: new Set(normalizedTags),
       })
     })
-    return Array.from(byKey.values())
+
+    return Array.from(byKey.values()).map((item) => ({
+      ...item,
+      tags: Array.from(item.tags).sort((left, right) => left.localeCompare(right)),
+    }))
   }, [catalog.datasets])
+
+  const assetTagOptions = useMemo(() => {
+    const values = new Set()
+    assetOptions.forEach((item) => {
+      item.tags.forEach((tag) => values.add(String(tag)))
+    })
+    return Array.from(values).sort((left, right) => left.localeCompare(right))
+  }, [assetOptions])
+
+  const assetSourceOptions = useMemo(
+    () => [
+      { id: 'all', label: 'Todos' },
+      { id: 'yahoo', label: 'Yahoo' },
+      { id: 'binance', label: 'Binance' },
+    ],
+    [],
+  )
 
   const assetDatasets = useMemo(() => {
     if (!selectedAssetKey) {
@@ -99,15 +151,26 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   )
 
   const filteredAssetOptions = useMemo(() => {
-    const query = assetSearchQuery.trim().toLowerCase()
-    if (!query) {
-      return assetOptions
-    }
+    const query = deferredAssetSearchQuery.trim().toLowerCase()
     return assetOptions.filter((item) => {
-      const haystack = `${item.symbol} ${item.market} ${item.label}`.toLowerCase()
+      if (assetSourceFilter !== 'all' && item.source !== assetSourceFilter) {
+        return false
+      }
+      if (assetTagFilter !== 'all' && !item.tags.some((tag) => String(tag).toLowerCase() === assetTagFilter)) {
+        return false
+      }
+      if (!query) {
+        return true
+      }
+      const haystack = `${item.symbol} ${item.market} ${item.label} ${item.source} ${item.assetClass} ${item.tags.join(' ')}`.toLowerCase()
       return haystack.includes(query)
     })
-  }, [assetOptions, assetSearchQuery])
+  }, [assetOptions, deferredAssetSearchQuery, assetSourceFilter, assetTagFilter])
+
+  const visibleSavedTemporalities = useMemo(
+    () => savedTemporalities.slice(0, savedTemporalitiesRenderCount),
+    [savedTemporalities, savedTemporalitiesRenderCount],
+  )
 
   const selectedAlgorithm = useMemo(
     () => savedTemporalities.find((item) => item.id === selectedAlgorithmId) || catalog.algorithms.find((item) => item.id === selectedAlgorithmId) || null,
@@ -118,6 +181,14 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     () => catalog.datasets.find((item) => item.id === selectedDatasetId) || null,
     [catalog.datasets, selectedDatasetId],
   )
+
+  const selectedAlgorithmDataset = useMemo(() => {
+    const boundDatasetId = String(selectedAlgorithm?.bound_dataset_id || '').trim()
+    if (boundDatasetId) {
+      return catalog.datasets.find((item) => item.id === boundDatasetId) || null
+    }
+    return selectedDataset
+  }, [catalog.datasets, selectedAlgorithm, selectedDataset])
 
   const lockedDatasetId = selectedAlgorithm?.bound_dataset_id || ''
   const datasetOptions = lockedDatasetId
@@ -155,6 +226,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
   }, [selectedAssetOption])
 
   useEffect(() => {
+    setSavedTemporalitiesRenderCount(INITIAL_SAVED_TEMPORALITIES_LIMIT)
+  }, [selectedAssetKey, selectedAlgorithmId, sidebarTab])
+
+  useEffect(() => {
     if (!savedTemporalities.length) {
       setSelectedAlgorithmId('')
       setSelectedJobId('')
@@ -170,7 +245,26 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       return
     }
     setParameterConfig(buildInitialParameterConfig(selectedAlgorithm.parameters))
-  }, [selectedAlgorithmId])
+  }, [selectedAlgorithm])
+
+  useEffect(() => {
+    if (!selectedAlgorithmId) {
+      setWeightedAverageConfig(buildInitialWeightedAverageConfig())
+      setScoreConfig(buildInitialScoreConfig())
+      return
+    }
+    setWeightedAverageConfig(buildInitialWeightedAverageConfig(selectedAlgorithm?.base_params || selectedAlgorithm?.params || null))
+    setScoreConfig(buildInitialScoreConfig(selectedAlgorithm?.base_params || selectedAlgorithm?.params || null))
+  }, [selectedAlgorithmId, selectedAlgorithm])
+
+  useEffect(() => {
+    const resultParameters = selectedJob?.result?.best_result?.parameters
+    if (!resultParameters || typeof resultParameters !== 'object') {
+      return
+    }
+    setWeightedAverageConfig(buildInitialWeightedAverageConfig(resultParameters))
+    setScoreConfig(buildInitialScoreConfig(resultParameters))
+  }, [selectedJobId, selectedJob])
 
   useEffect(() => {
     setManualSelectionPeriod(null)
@@ -230,6 +324,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       return
     }
     let cancelled = false
+    let timerId = 0
 
     async function loadPreview() {
       setPreviewLoading(true)
@@ -250,11 +345,14 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       }
     }
 
-    loadPreview()
+    timerId = window.setTimeout(loadPreview, selectedJob?.result?.best_result ? 220 : 0)
     return () => {
       cancelled = true
+      if (timerId) {
+        window.clearTimeout(timerId)
+      }
     }
-  }, [selectedDatasetId])
+  }, [selectedDatasetId, selectedJob?.result?.best_result])
 
   useEffect(() => {
     if (!initialSelection || !catalog.algorithms.length || !catalog.datasets.length) {
@@ -290,7 +388,6 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     async function syncJob() {
       if (!cancelled && isFirstSync) {
         setSelectedJobLoading(true)
-        setSelectedJob(null)
       }
       try {
         const job = await fetchBacktestJob(selectedJobId)
@@ -327,24 +424,28 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     if (!selectedAlgorithm) {
       return []
     }
-    return jobs.filter((job) => isSameAlgorithmFamily(selectedAlgorithm, job))
-  }, [jobs, selectedAlgorithm])
+    return jobs
+      .filter((job) => isSameAlgorithmFamily(selectedAlgorithm, job))
+      .sort((left, right) => compareMatchingJobs(left, right, selectedAlgorithmDataset))
+  }, [jobs, selectedAlgorithm, selectedAlgorithmDataset])
 
   useEffect(() => {
     if (!selectedAlgorithmId) {
       setSelectedJobId('')
       return
     }
-    const preferredJob = matchingTemporalityJobs.find((job) => job.id === selectedJobId)
+    const preferredJob = matchingTemporalityJobs.find((job) => job.status === 'completed' && !isJobStaleForDataset(job, selectedAlgorithmDataset))
+      || matchingTemporalityJobs.find((job) => !isJobStaleForDataset(job, selectedAlgorithmDataset))
+      || matchingTemporalityJobs.find((job) => job.id === selectedJobId)
       || matchingTemporalityJobs.find((job) => job.status === 'completed')
       || matchingTemporalityJobs[0]
       || null
     setSelectedJobId(preferredJob?.id || '')
-  }, [selectedAlgorithmId, matchingTemporalityJobs])
+  }, [selectedAlgorithmDataset, selectedAlgorithmId, selectedJobId, matchingTemporalityJobs])
 
   useEffect(() => {
-    const hasCompletedMatchingJob = matchingTemporalityJobs.some((job) => job.status === 'completed')
-    if (!selectedAlgorithmId || !selectedDatasetId || !selectedAlgorithm || hasCompletedMatchingJob || restoringJob) {
+    const hasFreshCompletedMatchingJob = matchingTemporalityJobs.some((job) => job.status === 'completed' && !isJobStaleForDataset(job, selectedAlgorithmDataset))
+    if (!selectedAlgorithmId || !selectedDatasetId || !selectedAlgorithm || hasFreshCompletedMatchingJob || restoringJob) {
       return
     }
     if (!selectedAlgorithm.parameters?.length) {
@@ -385,48 +486,65 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     return () => {
       cancelled = true
     }
-  }, [matchingTemporalityJobs, restoringJob, selectedAlgorithm, selectedAlgorithmId, selectedDatasetId])
+  }, [matchingTemporalityJobs, restoringJob, selectedAlgorithm, selectedAlgorithmDataset, selectedAlgorithmId, selectedDatasetId])
 
   async function loadInitialState(preferredSelection = null) {
     setCatalogLoading(true)
     setJobsLoading(true)
     setError('')
-    try {
-      const [catalogPayload, algorithmsPayload, jobsPayload] = await Promise.all([fetchBacktestCatalog(), fetchAlgorithms(), fetchBacktestJobs()])
-      const mergedCatalog = mergeBacktestCatalog(catalogPayload, algorithmsPayload)
-      setCatalog(mergedCatalog)
-      setJobs(jobsPayload)
-      const firstAlgorithm = mergedCatalog.algorithms[0]
-      const firstDataset = mergedCatalog.datasets[0]
-      const selection = preferredSelection || initialSelection || {}
-      const resolvedAlgorithm = selection.algorithmId && mergedCatalog.algorithms.some((item) => item.id === selection.algorithmId)
-        ? mergedCatalog.algorithms.find((item) => item.id === selection.algorithmId)
-        : (firstAlgorithm || null)
-      const fallbackAssetKey = resolvedAlgorithm
-        ? `${String(resolvedAlgorithm.symbol || '').trim()}::${String(resolvedAlgorithm.market || '').trim()}`
-        : (firstDataset ? `${String(firstDataset.symbol || '').trim()}::${String(firstDataset.market || '').trim()}` : '')
-      const resolvedAssetKey = selection.assetKey && mergedCatalog.datasets.some((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === selection.assetKey)
-        ? selection.assetKey
-        : fallbackAssetKey
-      const datasetsForAsset = mergedCatalog.datasets.filter((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === resolvedAssetKey)
-      const resolvedDatasetId = selection.datasetId && mergedCatalog.datasets.some((item) => item.id === selection.datasetId)
-        ? selection.datasetId
-        : (resolvedAlgorithm?.bound_dataset_id || datasetsForAsset[0]?.id || firstDataset?.id || '')
-      const matchingJobsForAlgorithm = resolvedAlgorithm ? jobsPayload.filter((item) => item.algorithm_id === resolvedAlgorithm.id) : []
-      const resolvedJobId = selection.jobId && jobsPayload.some((item) => item.id === selection.jobId)
-        ? selection.jobId
-        : (matchingJobsForAlgorithm.find((item) => item.status === 'completed')?.id || matchingJobsForAlgorithm[0]?.id || jobsPayload[0]?.id || '')
-
-      setSelectedAssetKey(resolvedAssetKey)
-      setSelectedAlgorithmId(resolvedAlgorithm?.id || '')
-      setSelectedDatasetId(resolvedDatasetId)
-      setSelectedJobId(resolvedJobId)
-    } catch (loadError) {
-      setError(loadError.message)
-    } finally {
-      setCatalogLoading(false)
-      setJobsLoading(false)
+    let hasReportedError = false
+    const selection = preferredSelection || initialSelection || {}
+    const reportLoadError = (loadError) => {
+      if (!hasReportedError) {
+        hasReportedError = true
+        setError(loadError.message)
+      }
+      return null
     }
+
+    const catalogPromise = Promise.all([fetchBacktestCatalog(), fetchAlgorithms()])
+      .then(([catalogPayload, algorithmsPayload]) => {
+        const mergedCatalog = mergeBacktestCatalog(catalogPayload, algorithmsPayload)
+        const firstAlgorithm = mergedCatalog.algorithms[0]
+        const firstDataset = mergedCatalog.datasets[0]
+        const resolvedAlgorithm = selection.algorithmId && mergedCatalog.algorithms.some((item) => item.id === selection.algorithmId)
+          ? mergedCatalog.algorithms.find((item) => item.id === selection.algorithmId)
+          : (firstAlgorithm || null)
+        const fallbackAssetKey = resolvedAlgorithm
+          ? `${String(resolvedAlgorithm.symbol || '').trim()}::${String(resolvedAlgorithm.market || '').trim()}`
+          : (firstDataset ? `${String(firstDataset.symbol || '').trim()}::${String(firstDataset.market || '').trim()}` : '')
+        const resolvedAssetKey = selection.assetKey && mergedCatalog.datasets.some((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === selection.assetKey)
+          ? selection.assetKey
+          : fallbackAssetKey
+        const datasetsForAsset = mergedCatalog.datasets.filter((item) => `${String(item.symbol || '').trim()}::${String(item.market || '').trim()}` === resolvedAssetKey)
+        const resolvedDatasetId = selection.datasetId && mergedCatalog.datasets.some((item) => item.id === selection.datasetId)
+          ? selection.datasetId
+          : (resolvedAlgorithm?.bound_dataset_id || datasetsForAsset[0]?.id || firstDataset?.id || '')
+
+        setCatalog(mergedCatalog)
+        setSelectedAssetKey(resolvedAssetKey)
+        setSelectedAlgorithmId(resolvedAlgorithm?.id || '')
+        setSelectedDatasetId(resolvedDatasetId)
+      })
+      .catch(reportLoadError)
+      .finally(() => {
+        setCatalogLoading(false)
+      })
+
+    const jobsPromise = fetchBacktestJobs()
+      .then((jobsPayload) => {
+        const nextJobs = Array.isArray(jobsPayload) ? jobsPayload : []
+        setJobs(nextJobs)
+        if (selection.jobId && nextJobs.some((item) => item.id === selection.jobId)) {
+          setSelectedJobId(selection.jobId)
+        }
+      })
+      .catch(reportLoadError)
+      .finally(() => {
+        setJobsLoading(false)
+      })
+
+    await Promise.allSettled([catalogPromise, jobsPromise])
   }
 
   function handleOpenSaveModal() {
@@ -463,6 +581,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         name: trimmedName,
         dataset: selectedDataset,
         period: manualSelectionPeriod,
+        weightedAverageConfig,
+        scoreConfig,
       }))
       const createdAlgorithmId = String(created?.id || created?.slug || '').trim()
       if (!createdAlgorithmId) {
@@ -503,6 +623,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         const created = await createCustomAlgorithm(buildPreviewTemporalityPayload({
           dataset: selectedDataset,
           config: previewConfig,
+          weightedAverageConfig,
+          scoreConfig,
         }))
         const createdAlgorithmId = String(created?.id || created?.slug || '').trim()
         if (!createdAlgorithmId) {
@@ -522,6 +644,28 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         })
         pushToast('Temporalidad creada y backtest lanzado desde la configuracion rapida.', 'success')
         return
+      }
+
+      if (selectedAlgorithm && selectedAlgorithm.source_type === 'custom_builder' && hasSeasonalConfigChanged(selectedAlgorithm.base_params || selectedAlgorithm.params || {}, weightedAverageConfig, scoreConfig)) {
+        const datasetForPersistence = selectedAlgorithmDataset || selectedDataset
+        if (!datasetForPersistence) {
+          throw new Error('No se pudo resolver el dataset para persistir la configuracion seasonal')
+        }
+        const updatedAlgorithm = await updateCustomAlgorithm(
+          selectedAlgorithm.id,
+          buildExistingTemporalityPayload({
+            algorithm: selectedAlgorithm,
+            dataset: datasetForPersistence,
+            weightedAverageConfig,
+            scoreConfig,
+          }),
+        )
+        if (updatedAlgorithm?.id) {
+          setCatalog((current) => ({
+            ...current,
+            algorithms: current.algorithms.map((item) => (item.id === updatedAlgorithm.id ? updatedAlgorithm : item)),
+          }))
+        }
       }
 
       const job = await createBacktestJob({
@@ -762,13 +906,11 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     return jobs.filter((job) => job.dataset?.symbol === selectedDataset.symbol)
   }, [jobs, onlySelectedAssetJobs, selectedDataset])
 
-  const loadingOverlayLabel = catalogLoading || jobsLoading
-    ? 'Buscando informacion seasonal...'
+  const loadingOverlayLabel = catalogLoading
+    ? t('backtesting.loadingSeasonalsInfo')
     : selectedJobLoading
-      ? 'Cargando detalle del backtest...'
-      : previewLoading
-        ? 'Cargando grafico del activo...'
-        : ''
+      ? t('backtesting.loadingBacktestDetail')
+      : ''
 
   const showLoadingOverlay = Boolean(loadingOverlayLabel)
 
@@ -809,6 +951,23 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
     [selectedJob],
   )
 
+  const hasVisibleSelectedJobResult = Boolean(selectedJobSegments)
+  const hasVisiblePreviewResult = Boolean(previewSegments)
+  const visualizationDetailLoading = (selectedJobLoading || previewLoading) && !hasVisibleSelectedJobResult && !hasVisiblePreviewResult
+  const visualizationBackgroundLoading = (selectedJobLoading || previewLoading) && (hasVisibleSelectedJobResult || hasVisiblePreviewResult)
+  const visualizationDetailLoadingLabel = selectedJobLoading
+      ? t('backtesting.loadingBacktestDetail')
+      : previewLoading
+        ? t('backtesting.loadingBaseChart')
+        : ''
+
+  const weightedAverageYearDistribution = useMemo(() => {
+    const candles = visibleSeasonalCandles.length
+      ? visibleSeasonalCandles
+      : (selectedJobSegments?.full?.candles || previewSegments?.full?.candles || [])
+    return buildWeightedAverageYearDistribution(candles, weightedAverageConfig)
+  }, [selectedJobSegments, previewSegments, visibleSeasonalCandles, weightedAverageConfig])
+
   const activeSeasonalVisualization = useMemo(
     () => (draftingManualTemporality
       ? null
@@ -818,10 +977,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
 
   const dashboardSummary = useMemo(() => {
     if (selectedAssetOption?.label) {
-      return `Explora temporalidades, revisa ventanas históricas y guarda configuraciones para ${selectedAssetOption.label}.`
+      return t('backtesting.dashboardSummaryAsset', { asset: selectedAssetOption.label })
     }
-    return 'Explora temporalidades, revisa ventanas históricas y guarda configuraciones desde el panel lateral.'
-  }, [selectedAssetOption])
+    return t('backtesting.dashboardSummaryDefault')
+  }, [selectedAssetOption, t])
 
   function handleDisplayedTradesChange(nextTrades) {
     setDisplayedTradesPreview((current) => {
@@ -829,6 +988,16 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
         return current
       }
       return Array.isArray(nextTrades) ? nextTrades : []
+    })
+  }
+
+  function handleVisibleSeasonalCandlesChange(nextCandles) {
+    setVisibleSeasonalCandles((current) => {
+      const normalized = Array.isArray(nextCandles) ? nextCandles : []
+      if (current.length === normalized.length && current[0]?.timestamp === normalized[0]?.timestamp && current[current.length - 1]?.timestamp === normalized[normalized.length - 1]?.timestamp) {
+        return current
+      }
+      return normalized
     })
   }
 
@@ -841,8 +1010,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
       ? {
           ...(selectedAlgorithm?.base_params || {}),
           ...((selectedJob?.result?.best_result?.parameters || {})),
+          ...buildWeightedAverageParams(weightedAverageConfig),
+          ...buildScoreParams(scoreConfig),
         }
-      : buildPreviewTemporalityPayload({ dataset: selectedDataset, config: previewConfig }).params
+      : buildPreviewTemporalityPayload({ dataset: selectedDataset, config: previewConfig, weightedAverageConfig, scoreConfig }).params
 
     setResolvingBestPair(true)
     setBestPairProgressPct(0)
@@ -947,14 +1118,14 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
             <div className="seasonals-mono-grid-hero">
               <div className="seasonals-mono-grid-copy">
                 <div className="seasonals-mono-grid-title-row">
-                  <h2>Seasonals</h2>
+                  <h2>{t('backtesting.seasonals')}</h2>
                 </div>
               </div>
 
               <div className="seasonals-mono-grid-controls">
                 <div className="seasonals-mono-grid-toolbar">
                   <label className="chart-control select-control backtesting-header-select seasonals-mono-grid-search">
-                    <span>Activo</span>
+                    <span>{t('backtesting.asset')}</span>
                     <div className={`asset-search-combobox ${assetSearchOpen ? 'is-open' : ''}`}>
                       <div className="asset-search-field-shell">
                         <span className="asset-search-icon" aria-hidden="true"><SearchGlyph /></span>
@@ -977,15 +1148,60 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                               setAssetSearchQuery(selectedAssetOption?.label || '')
                             }
                           }}
-                          placeholder="Buscar activo"
+                          placeholder={t('backtesting.searchAsset')}
                           disabled={catalogLoading || !assetOptions.length}
-                          aria-label="Buscar activo"
+                          aria-label={t('backtesting.searchAsset')}
                           autoComplete="off"
                         />
                       </div>
 
                       {assetSearchOpen ? (
-                        <div className="asset-search-results" role="listbox" aria-label="Resultados de activos">
+                        <div className="asset-search-results" role="listbox" aria-label={t('backtesting.assetResults')}>
+                          <div className="asset-search-toolbar">
+                            <div className="asset-search-filter-group" aria-label={t('backtesting.filterSource')}>
+                              {assetSourceOptions.map((option) => (
+                                <button
+                                  key={option.id}
+                                  type="button"
+                                  className={`asset-search-filter-chip ${assetSourceFilter === option.id ? 'active' : ''}`}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => setAssetSourceFilter(option.id)}
+                                  aria-pressed={assetSourceFilter === option.id}
+                                >
+                                  {option.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="asset-search-filter-group" aria-label={t('backtesting.filterTag')}>
+                              <button
+                                type="button"
+                                className={`asset-search-filter-chip ${assetTagFilter === 'all' ? 'active' : ''}`}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => setAssetTagFilter('all')}
+                                aria-pressed={assetTagFilter === 'all'}
+                              >
+                                {t('backtesting.allTags')}
+                              </button>
+                              {assetTagOptions.map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  className={`asset-search-filter-chip ${assetTagFilter === tag.toLowerCase() ? 'active' : ''}`}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => setAssetTagFilter((current) => (current === tag.toLowerCase() ? 'all' : tag.toLowerCase()))}
+                                  aria-pressed={assetTagFilter === tag.toLowerCase()}
+                                >
+                                  {tag}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="asset-search-results-meta">
+                              <span className="badge neutral">{t('backtesting.assetsCount', { count: filteredAssetOptions.length })}</span>
+                            </div>
+                          </div>
+
                           {filteredAssetOptions.slice(0, 8).map((asset) => (
                             <button
                               key={asset.key}
@@ -995,10 +1211,10 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                               onClick={() => handleAssetSearchSelect(asset.key)}
                             >
                               <strong>{asset.symbol}</strong>
-                              <span>{asset.market}{asset.assetClass ? ` · ${asset.assetClass}` : ''}</span>
+                              <span>{formatAssetOptionMeta(asset)}</span>
                             </button>
                           ))}
-                          {!filteredAssetOptions.length ? <p className="asset-search-empty">No hay activos para esa busqueda.</p> : null}
+                          {!filteredAssetOptions.length ? <p className="asset-search-empty">{t('backtesting.noAssets')}</p> : null}
                         </div>
                       ) : null}
                     </div>
@@ -1011,7 +1227,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
           <section className="strategy-report-panel backtest-result-panel seasonals-radar-panel">
             <div className="panel-header compact">
               <div className="panel-header-title-with-action">
-                <h2>Radar estacional</h2>
+                <h2>{t('backtesting.radar')}</h2>
                 <button
                   className="ghost-button compact-action-button seasonals-toolbar-button is-new"
                   type="button"
@@ -1019,8 +1235,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                     setDraftingManualTemporality(true)
                     setManualSelectionRequestId((current) => current + 1)
                   }}
-                  aria-label="Nueva temporalidad"
-                  title="Nueva temporalidad"
+                  aria-label={t('backtesting.newTemporality')}
+                  title={t('backtesting.newTemporality')}
                 >
                   <span aria-hidden="true">+</span>
                 </button>
@@ -1029,8 +1245,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                   type="button"
                   onClick={handleOpenSaveModal}
                   disabled={!manualSelectionPeriod || !selectedDataset || savingManualTemporality}
-                  aria-label="Guardar temporalidad"
-                  title="Guardar temporalidad"
+                  aria-label={t('backtesting.saveTemporality')}
+                  title={t('backtesting.saveTemporality')}
                 >
                   <DiskGlyph />
                 </button>
@@ -1039,8 +1255,8 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                   type="button"
                   onClick={handleToggleAlerts}
                   disabled={!selectedAlgorithm?.id || togglingAlerts}
-                  aria-label={selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
-                  title={selectedAlgorithm?.enabled ? 'Desactivar alertas' : 'Activar alertas'}
+                  aria-label={selectedAlgorithm?.enabled ? t('backtesting.disableAlerts') : t('backtesting.enableAlerts')}
+                  title={selectedAlgorithm?.enabled ? t('backtesting.disableAlerts') : t('backtesting.enableAlerts')}
                 >
                   <BellGlyph />
                 </button>
@@ -1054,7 +1270,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                     <div className="progress-bar" style={{ width: `${Math.max(0, Math.min(100, Number(selectedJob.progress_pct || 0)))}%` }} />
                   </div>
                 ) : null}
-                {selectedJob.status !== 'completed' ? <p className="progress-copy">{selectedJob.progress_message || 'Sin actividad registrada.'}</p> : null}
+                {selectedJob.status !== 'completed' ? <p className="progress-copy">{selectedJob.progress_message || t('backtesting.noActivity')}</p> : null}
                 {selectedJob.error ? <p className="runtime-error is-visible">{selectedJob.error}</p> : null}
 
                 {selectedJob.result?.best_result ? (
@@ -1064,10 +1280,19 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                         segments={selectedJobSegments}
                         defaultSegment={selectedJob.result.best_result.test_visualization ? 'test' : 'full'}
                         seasonalVisualization={activeSeasonalVisualization}
+                        weightedAverageConfig={weightedAverageConfig}
+                        scoreConfig={scoreConfig}
+                        onWeightedAverageConfigChange={setWeightedAverageConfig}
+                        onScoreConfigChange={setScoreConfig}
                         layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
                         manualSelectionRequestId={manualSelectionRequestId}
                         onManualPeriodChange={setManualSelectionPeriod}
                         onDisplayedTradesChange={handleDisplayedTradesChange}
+                        onVisibleCandlesChange={handleVisibleSeasonalCandlesChange}
+                        referenceCandles={previewDatasetCandles}
+                        isDataLoading={visualizationDetailLoading}
+                        isBackgroundLoading={visualizationBackgroundLoading}
+                        loadingLabel={visualizationDetailLoadingLabel}
                         onBestPairRequest={handleResolveBestPair}
                         bestPairLoading={resolvingBestPair}
                         bestPairProgressPct={bestPairProgressPct}
@@ -1081,10 +1306,19 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                     segments={previewSegments}
                     defaultSegment="full"
                     seasonalVisualization={activeSeasonalVisualization}
+                    weightedAverageConfig={weightedAverageConfig}
+                    scoreConfig={scoreConfig}
+                    onWeightedAverageConfigChange={setWeightedAverageConfig}
+                    onScoreConfigChange={setScoreConfig}
                     layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
                     manualSelectionRequestId={manualSelectionRequestId}
                     onManualPeriodChange={setManualSelectionPeriod}
                     onDisplayedTradesChange={handleDisplayedTradesChange}
+                    onVisibleCandlesChange={handleVisibleSeasonalCandlesChange}
+                    referenceCandles={previewDatasetCandles}
+                    isDataLoading={visualizationDetailLoading}
+                    isBackgroundLoading={visualizationBackgroundLoading}
+                    loadingLabel={visualizationDetailLoadingLabel}
                     onBestPairRequest={handleResolveBestPair}
                     bestPairLoading={resolvingBestPair}
                     bestPairProgressPct={bestPairProgressPct}
@@ -1101,16 +1335,25 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                   segments={previewSegments}
                   defaultSegment="full"
                   seasonalVisualization={activeSeasonalVisualization}
+                  weightedAverageConfig={weightedAverageConfig}
+                  scoreConfig={scoreConfig}
+                  onWeightedAverageConfigChange={setWeightedAverageConfig}
+                  onScoreConfigChange={setScoreConfig}
                   layoutVersion={sidebarCollapsed ? 'collapsed' : 'expanded'}
                   manualSelectionRequestId={manualSelectionRequestId}
                   onManualPeriodChange={setManualSelectionPeriod}
                   onDisplayedTradesChange={handleDisplayedTradesChange}
+                  onVisibleCandlesChange={handleVisibleSeasonalCandlesChange}
+                  referenceCandles={previewDatasetCandles}
+                  isDataLoading={visualizationDetailLoading}
+                  isBackgroundLoading={visualizationBackgroundLoading}
+                  loadingLabel={visualizationDetailLoadingLabel}
                   onBestPairRequest={handleResolveBestPair}
                   bestPairLoading={resolvingBestPair}
                   bestPairProgressPct={bestPairProgressPct}
                 />
                 <div className="form-actions">
-                  <span className="badge info">{selectedAlgorithmId ? (restoringJob ? 'Reconstruyendo el resultado guardado para mostrar metricas y operaciones...' : 'No hay jobs historicos para esta temporalidad. Se muestra el grafico base mientras se reconstruye el resultado.') : 'No hay temporalidades guardadas para este activo todavia. Puedes crear una desde este grafico.'}</span>
+                  <span className="badge info">{selectedAlgorithmId ? 'No hay jobs historicos para esta temporalidad. Se muestra el grafico base mientras se reconstruye el resultado.' : 'No hay temporalidades guardadas para este activo todavia. Puedes crear una desde este grafico.'}</span>
                 </div>
               </>
             ) : (
@@ -1151,7 +1394,7 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
             {sidebarTab === 'saved' ? (
               <div className="backtesting-side-scroll saved-temporalities-scroll">
                 <div className="saved-temporalities-list">
-                  {savedTemporalities.map((algorithm) => (
+                  {visibleSavedTemporalities.map((algorithm) => (
                     <div
                       key={algorithm.id}
                       className={`saved-temporality-item ${selectedAlgorithmId === algorithm.id && !draftingManualTemporality ? 'active' : ''}`}
@@ -1219,11 +1462,22 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                         </div>
                       </div>
                       <span>{algorithm.symbol} · {algorithm.market} · {algorithm.timeframe || 'ligada'}</span>
+                      {buildSavedTemporalityMetricsLabel(algorithm) ? <span>{buildSavedTemporalityMetricsLabel(algorithm)}</span> : null}
                       {selectedAlgorithmId === algorithm.id && !draftingManualTemporality ? (
                         <MiniTradeReturnsPreview trades={displayedTradesPreview.length ? displayedTradesPreview : resolveJobTradePreview(selectedJob)} />
                       ) : null}
                     </div>
                   ))}
+                  {savedTemporalities.length > visibleSavedTemporalities.length ? (
+                    <button
+                      type="button"
+                      className="ghost-button compound-list-more"
+                      onClick={() => setSavedTemporalitiesRenderCount((current) => current + SAVED_TEMPORALITIES_STEP)}
+                    >
+                      {t('backtesting.showingItems', { visible: visibleSavedTemporalities.length, total: savedTemporalities.length })}
+                      <span>{t('backtesting.loadMore')}</span>
+                    </button>
+                  ) : null}
                   {!savedTemporalities.length ? <p className="empty-copy">No hay temporalidades guardadas para este activo.</p> : null}
                 </div>
               </div>
@@ -1341,6 +1595,56 @@ export default function BacktestingManager({ pushToast, onAlgorithmSaved, initia
                       </div>
                     </section>
                   ) : null}
+
+                  <section className="backtesting-weighted-average-section">
+                    <article className="backtesting-preview-card backtesting-weighted-average-card">
+                      <strong>Promedio ponderado</strong>
+                      <div className="backtesting-preview-card-body">
+                        <label className="checkbox-row compact-checkbox-row backtesting-weighted-average-toggle">
+                          <input
+                            type="checkbox"
+                            checked={weightedAverageConfig.enabled}
+                            onChange={(event) => setWeightedAverageConfig((current) => ({ ...current, enabled: event.target.checked }))}
+                          />
+                          <span>Dar mas peso a los ultimos anos</span>
+                        </label>
+                        <p className="backtesting-weighted-average-copy">Cuando esta activo, el seasonal prioriza anos recientes tanto en el grafico como en el score.</p>
+                        {weightedAverageConfig.enabled ? (
+                          <div className="backtesting-weighted-average-slider-shell">
+                            <div className="backtesting-weighted-average-slider-head">
+                              <span>Intensidad</span>
+                              <strong>{`${weightedAverageConfig.intensity}%`}</strong>
+                            </div>
+                            <input
+                              type="range"
+                              min="0"
+                              max="100"
+                              step="1"
+                              value={weightedAverageConfig.intensity}
+                              onChange={(event) => setWeightedAverageConfig((current) => ({
+                                ...current,
+                                intensity: sanitizeWeightedAverageIntensity(event.target.value),
+                              }))}
+                            />
+                            <div className="backtesting-weighted-average-slider-scale" aria-hidden="true">
+                              <span>Uniforme</span>
+                              <span>Mas recencia</span>
+                            </div>
+                          </div>
+                        ) : null}
+                        <label className="checkbox-row compact-checkbox-row backtesting-weighted-average-toggle">
+                          <input
+                            type="checkbox"
+                            checked={scoreConfig.stdDevScoreEnabled}
+                            onChange={(event) => setScoreConfig({ stdDevScoreEnabled: event.target.checked })}
+                          />
+                          <span>Usar desviacion estandar en el score</span>
+                        </label>
+                        <p className="backtesting-weighted-average-copy">Si esta activo, el score penaliza seasonals con retornos por trade mas dispersos.</p>
+                        <WeightedAverageYearDistributionChart items={weightedAverageYearDistribution} enabled={weightedAverageConfig.enabled} />
+                      </div>
+                    </article>
+                  </section>
 
                   <div className="backtesting-control-grid compact-sidebar-control-grid">
                     <label className="chart-control select-control">
@@ -1628,13 +1932,15 @@ function resolveJobTone(status) {
   return 'neutral'
 }
 
-function buildManualTemporalityPayload({ name, dataset, period }) {
+function buildManualTemporalityPayload({ name, dataset, period, weightedAverageConfig, scoreConfig }) {
   const startMonthDay = toMonthDayToken(period?.start)
   return {
     name,
     description: `Temporalidad manual ${formatMonthDayLabel(period?.start)} a ${formatMonthDayLabel(period?.end)} sobre ${dataset.symbol} ${dataset.timeframe}.`,
     dataset_id: dataset.id,
     params: {
+      ...buildWeightedAverageParams(weightedAverageConfig),
+      ...buildScoreParams(scoreConfig),
       use_longs: true,
       use_shorts: false,
       enable_weekday_filter: false,
@@ -1667,6 +1973,34 @@ function buildManualTemporalityPayload({ name, dataset, period }) {
   }
 }
 
+function resolveDatasetSource(dataset) {
+  const rawId = String(dataset?.id || '').trim().toLowerCase()
+  if (rawId.startsWith('binance:') || rawId.startsWith('crypto:')) {
+    return 'binance'
+  }
+  if (rawId.startsWith('yahoo:') || rawId.startsWith('stocks:')) {
+    return 'yahoo'
+  }
+  return ''
+}
+
+function formatAssetOptionMeta(asset) {
+  const segments = []
+  if (asset.source) {
+    segments.push(asset.source === 'yahoo' ? 'Yahoo' : asset.source === 'binance' ? 'Binance' : asset.source)
+  }
+  if (asset.market) {
+    segments.push(asset.market)
+  }
+  if (asset.assetClass) {
+    segments.push(asset.assetClass)
+  }
+  if (asset.tags.length) {
+    segments.push(asset.tags.slice(0, 2).join(' · '))
+  }
+  return segments.join(' · ')
+}
+
 function buildInitialPreviewConfig() {
   return {
     entryStartMonth: '',
@@ -1688,6 +2022,69 @@ function buildInitialPreviewConfig() {
   }
 }
 
+function buildInitialWeightedAverageConfig(params = null) {
+  return {
+    enabled: Boolean(params?.weighted_average_enabled),
+    intensity: sanitizeWeightedAverageIntensity(params?.weighted_average_intensity ?? DEFAULT_WEIGHTED_AVERAGE_INTENSITY),
+  }
+}
+
+function buildInitialScoreConfig(params = null) {
+  return {
+    stdDevScoreEnabled: Boolean(params?.std_dev_score_enabled),
+  }
+}
+
+function sanitizeWeightedAverageIntensity(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_WEIGHTED_AVERAGE_INTENSITY
+  }
+  return Math.max(0, Math.min(100, Math.round(numeric)))
+}
+
+function buildWeightedAverageParams(config) {
+  return {
+    weighted_average_enabled: Boolean(config?.enabled),
+    weighted_average_intensity: sanitizeWeightedAverageIntensity(config?.intensity ?? DEFAULT_WEIGHTED_AVERAGE_INTENSITY),
+  }
+}
+
+function buildScoreParams(config) {
+  return {
+    std_dev_score_enabled: Boolean(config?.stdDevScoreEnabled),
+  }
+}
+
+function hasWeightedAverageConfigChanged(parameters, config) {
+  const current = buildInitialWeightedAverageConfig(parameters)
+  const next = buildInitialWeightedAverageConfig(buildWeightedAverageParams(config))
+  return current.enabled !== next.enabled || current.intensity !== next.intensity
+}
+
+function hasScoreConfigChanged(parameters, config) {
+  const current = buildInitialScoreConfig(parameters)
+  const next = buildInitialScoreConfig(buildScoreParams(config))
+  return current.stdDevScoreEnabled !== next.stdDevScoreEnabled
+}
+
+function hasSeasonalConfigChanged(parameters, weightedAverageConfig, scoreConfig) {
+  return hasWeightedAverageConfigChanged(parameters, weightedAverageConfig) || hasScoreConfigChanged(parameters, scoreConfig)
+}
+
+function buildExistingTemporalityPayload({ algorithm, dataset, weightedAverageConfig, scoreConfig }) {
+  return {
+    name: String(algorithm?.name || '').trim(),
+    description: String(algorithm?.description || '').trim(),
+    dataset_id: dataset.id,
+    params: {
+      ...(algorithm?.base_params || algorithm?.params || {}),
+      ...buildWeightedAverageParams(weightedAverageConfig),
+      ...buildScoreParams(scoreConfig),
+    },
+  }
+}
+
 function isPreviewConfigValid(config) {
   return hasMonthDayValues(config.entryStartMonth, config.entryStartDay) && hasMonthDayValues(config.entryEndMonth, config.entryEndDay)
 }
@@ -1698,7 +2095,7 @@ function hasMonthDayValues(month, day) {
   return Number.isInteger(numericMonth) && numericMonth >= 1 && numericMonth <= 12 && Number.isInteger(numericDay) && numericDay >= 1 && numericDay <= 31
 }
 
-function buildPreviewTemporalityPayload({ dataset, config }) {
+function buildPreviewTemporalityPayload({ dataset, config, weightedAverageConfig, scoreConfig }) {
   const entryStartLabel = `${String(config.entryStartMonth).padStart(2, '0')}-${String(config.entryStartDay).padStart(2, '0')}`
   const entryEndLabel = `${String(config.entryEndMonth).padStart(2, '0')}-${String(config.entryEndDay).padStart(2, '0')}`
   return {
@@ -1706,6 +2103,8 @@ function buildPreviewTemporalityPayload({ dataset, config }) {
     description: `Temporalidad rapida ${entryStartLabel} a ${entryEndLabel} sobre ${dataset.symbol} ${dataset.timeframe}.`,
     dataset_id: dataset.id,
     params: {
+      ...buildWeightedAverageParams(weightedAverageConfig),
+      ...buildScoreParams(scoreConfig),
       use_longs: true,
       use_shorts: false,
       enable_weekday_filter: false,
@@ -1954,8 +2353,92 @@ function normalizeAlgorithmFamilyKey(value) {
   return String(value || '').trim().toLowerCase().replace(/-\d{14}$/, '')
 }
 
+function compareMatchingJobs(leftJob, rightJob, dataset) {
+  const leftIsFresh = !isJobStaleForDataset(leftJob, dataset)
+  const rightIsFresh = !isJobStaleForDataset(rightJob, dataset)
+  if (leftIsFresh !== rightIsFresh) {
+    return leftIsFresh ? -1 : 1
+  }
+
+  const leftCompleted = leftJob?.status === 'completed'
+  const rightCompleted = rightJob?.status === 'completed'
+  if (leftCompleted !== rightCompleted) {
+    return leftCompleted ? -1 : 1
+  }
+
+  const leftCompletedAt = parseComparableTimestamp(leftJob?.completed_at || leftJob?.updated_at || leftJob?.created_at)
+  const rightCompletedAt = parseComparableTimestamp(rightJob?.completed_at || rightJob?.updated_at || rightJob?.created_at)
+  if (leftCompletedAt !== rightCompletedAt) {
+    return rightCompletedAt - leftCompletedAt
+  }
+
+  return resolveJobProfit(rightJob) - resolveJobProfit(leftJob)
+}
+
+function isJobStaleForDataset(job, dataset) {
+  const datasetUpdatedAt = parseComparableTimestamp(dataset?.updated_at)
+  const jobCompletedAt = parseComparableTimestamp(job?.completed_at || job?.updated_at || job?.created_at)
+  if (!Number.isFinite(datasetUpdatedAt) || !Number.isFinite(jobCompletedAt)) {
+    return false
+  }
+  return jobCompletedAt < datasetUpdatedAt
+}
+
+function parseComparableTimestamp(value) {
+  const timestamp = Date.parse(String(value || '').trim())
+  return Number.isFinite(timestamp) ? timestamp : Number.NaN
+}
+
 function resolveJobProfit(job) {
   return Number(job?.result?.best_result?.test_metrics?.net_profit_pct ?? job?.result?.best_result?.metrics?.net_profit_pct ?? 0)
+}
+
+function resolveDisplayedScore(metrics) {
+  const explicitScore = Number(metrics?.score)
+  if (Number.isFinite(explicitScore)) {
+    return explicitScore
+  }
+  const annualizedProfitPct = Number(metrics?.annualized_profit_pct)
+  const netProfitPct = Number(metrics?.net_profit_pct)
+  const profitBasis = Number.isFinite(annualizedProfitPct) ? annualizedProfitPct : (Number.isFinite(netProfitPct) ? netProfitPct : 0)
+  const maxDrawdownPct = Number.isFinite(Number(metrics?.max_drawdown_pct)) ? Number(metrics.max_drawdown_pct) : 0
+  const rawProfitFactor = Number(metrics?.profit_factor)
+  const cappedProfitFactor = rawProfitFactor === Number.POSITIVE_INFINITY ? 3 : (Number.isFinite(rawProfitFactor) ? Math.min(rawProfitFactor, 3) : 0)
+  const standardDeviationPct = Number.isFinite(Number(metrics?.standard_deviation_pct)) ? Math.max(Number(metrics.standard_deviation_pct), 0) : 0
+  const stdDevScoreEnabled = Boolean(metrics?.std_dev_score_enabled)
+  const totalTrades = Number.isFinite(Number(metrics?.total_trades)) ? Math.max(Number(metrics.total_trades), 0) : 0
+  const periodDayCount = Number.isFinite(Number(metrics?.period_day_count)) ? Math.max(Number(metrics.period_day_count), 0) : 0
+
+  let score = (0.45 * profitBasis) + (0.35 * cappedProfitFactor * 100) - (0.20 * maxDrawdownPct) + (0.30 * Math.min(totalTrades, 40)) - (0.12 * periodDayCount)
+  if (!Number.isFinite(netProfitPct) || netProfitPct <= 0) {
+    score -= 15
+  }
+  if (!Number.isFinite(rawProfitFactor) || rawProfitFactor < 1) {
+    score -= 10
+  }
+  if (stdDevScoreEnabled) {
+    score -= STD_DEV_SCORE_WEIGHT * standardDeviationPct
+  }
+  if (totalTrades < 8) {
+    score -= (8 - totalTrades) * 1.5
+  }
+  return score
+}
+
+function buildSavedTemporalityMetricsLabel(algorithm) {
+  const metrics = algorithm?.metrics || null
+  if (!metrics) {
+    return ''
+  }
+  const parts = []
+  const score = resolveDisplayedScore(metrics)
+  if (Number.isFinite(score)) {
+    parts.push(`Score ${formatMetric(score, '', 1)}`)
+  }
+  if (metrics.net_profit_pct !== undefined && metrics.net_profit_pct !== null && !Number.isNaN(Number(metrics.net_profit_pct))) {
+    parts.push(`${formatMetric(metrics.net_profit_pct, '%', 1)} profit`)
+  }
+  return parts.join(' · ')
 }
 
 function areTradeCollectionsEqual(currentTrades, nextTrades) {
@@ -2059,19 +2542,19 @@ function buildVisualizationSegments(bestResult) {
   const segments = {}
   if (bestResult?.visualization?.candles?.length) {
     segments.full = {
-      ...bestResult.visualization,
+      ...filterSeasonalVisualizationSegment(bestResult.visualization),
       metrics: bestResult.metrics || {},
     }
   }
   if (bestResult?.train_visualization?.candles?.length) {
     segments.train = {
-      ...bestResult.train_visualization,
+      ...filterSeasonalVisualizationSegment(bestResult.train_visualization),
       metrics: bestResult.train_metrics || {},
     }
   }
   if (bestResult?.test_visualization?.candles?.length) {
     segments.test = {
-      ...bestResult.test_visualization,
+      ...filterSeasonalVisualizationSegment(bestResult.test_visualization),
       metrics: bestResult.test_metrics || {},
     }
   }
@@ -2079,16 +2562,46 @@ function buildVisualizationSegments(bestResult) {
 }
 
 function buildDatasetPreviewSegments(candles, metrics = null) {
-  if (!Array.isArray(candles) || !candles.length) {
+  const analysisCandles = filterSeasonalAnalysisCandles(candles)
+  if (!analysisCandles.length) {
     return null
   }
   return {
     full: {
-      candles,
+      candles: analysisCandles,
       trades: [],
       equity_curve: [],
       metrics: metrics || {},
     },
+  }
+}
+
+function filterSeasonalAnalysisCandles(candles) {
+  return (Array.isArray(candles) ? candles : []).filter((candle) => {
+    const date = new Date(candle?.timestamp)
+    if (Number.isNaN(date.getTime())) {
+      return true
+    }
+    return date.getUTCFullYear() !== SEASONAL_TEST_ONLY_YEAR
+  })
+}
+
+function filterSeasonalVisualizationSegment(segment) {
+  const candles = filterSeasonalAnalysisCandles(segment?.candles || [])
+  const allowedTimestamps = new Set(candles.map((candle) => String(candle.timestamp || '')))
+  const isAllowedTimestamp = (timestamp) => {
+    const date = new Date(timestamp)
+    if (Number.isNaN(date.getTime())) {
+      return true
+    }
+    return date.getUTCFullYear() !== SEASONAL_TEST_ONLY_YEAR
+  }
+
+  return {
+    ...segment,
+    candles,
+    equity_curve: (Array.isArray(segment?.equity_curve) ? segment.equity_curve : []).filter((point) => isAllowedTimestamp(point?.timestamp) || allowedTimestamps.has(String(point?.timestamp || ''))),
+    trades: (Array.isArray(segment?.trades) ? segment.trades : []).filter((trade) => isAllowedTimestamp(trade?.entry_timestamp) && isAllowedTimestamp(trade?.exit_timestamp)),
   }
 }
 
@@ -2199,13 +2712,41 @@ function HelpTip({ parameter }) {
 }
 
 function MetricsBlock({ metrics }) {
+  const score = resolveDisplayedScore(metrics)
   return (
     <div className="metrics-block">
       <div className="chart-summary-grid metrics-mini-grid">
         <SummaryCard label="Profit %" value={formatMetric(metrics.net_profit_pct, '%')} tone={resolveMetricTone(metrics.net_profit_pct)} />
+        <SummaryCard label="Score" value={formatMetric(score, '', 1)} tone={resolveMetricTone(score)} />
         <SummaryCard label="Drawdown %" value={formatMetric(metrics.max_drawdown_pct, '%')} tone="drawdown" />
         <SummaryCard label="Profit factor" value={formatMetric(metrics.profit_factor)} />
         <SummaryCard label="Trades" value={formatMetric(metrics.total_trades, '', 0)} />
+      </div>
+    </div>
+  )
+}
+
+function WeightedAverageYearDistributionChart({ items, enabled }) {
+  if (!items.length) {
+    return null
+  }
+
+  return (
+    <div className="weighted-year-distribution-panel">
+      <div className="weighted-year-distribution-head">
+        <strong>Distribucion por ano</strong>
+        <span>{enabled ? 'Pesos activos' : 'Pesos uniformes'}</span>
+      </div>
+      <div className="weighted-year-distribution-bars" aria-label="Distribucion de ponderacion por ano">
+        {items.map((item) => (
+          <div key={item.year} className="weighted-year-distribution-bar-group" title={`${item.year}: ${item.shareLabel}`}>
+            <span className="weighted-year-distribution-value">{item.shareLabel}</span>
+            <div className="weighted-year-distribution-bar-track">
+              <div className="weighted-year-distribution-bar-fill" style={{ height: `${Math.max(item.sharePct, 6)}%` }} />
+            </div>
+            <span className="weighted-year-distribution-year">{item.year}</span>
+          </div>
+        ))}
       </div>
     </div>
   )
@@ -2262,6 +2803,63 @@ function buildParameterConfig(parameter) {
         end: parameter.default,
         step: parameter.step,
       }
+}
+
+function buildWeightedAverageYearDistribution(candles, config) {
+  const years = Array.from(new Set(
+    (Array.isArray(candles) ? candles : [])
+      .map((candle) => {
+        const date = new Date(candle?.timestamp)
+        return Number.isNaN(date.getTime()) ? null : date.getUTCFullYear()
+      })
+      .filter((year) => Number.isInteger(year)),
+  )).sort((left, right) => left - right)
+
+  if (!years.length) {
+    return []
+  }
+
+  const weights = buildWeightedAverageYearWeights(years, config)
+  const totalWeight = years.reduce((sum, year) => sum + (weights.get(year) || 0), 0)
+  return years.map((year) => {
+    const sharePct = totalWeight > 0 ? ((weights.get(year) || 0) / totalWeight) * 100 : 0
+    return {
+      year,
+      sharePct,
+      shareLabel: `${sharePct.toFixed(1)}%`,
+    }
+  })
+}
+
+function buildWeightedAverageYearWeights(years, config) {
+  const orderedYears = [...years].sort((left, right) => left - right)
+  const enabled = Boolean(config?.enabled)
+  const intensity = sanitizeWeightedAverageIntensity(config?.intensity ?? DEFAULT_WEIGHTED_AVERAGE_INTENSITY)
+  if (!enabled || intensity <= 0 || orderedYears.length <= 1) {
+    return new Map(orderedYears.map((year) => [year, 1]))
+  }
+
+  const recentYears = orderedYears.slice(-Math.min(5, orderedYears.length))
+  const olderYears = orderedYears.slice(0, Math.max(0, orderedYears.length - recentYears.length))
+  const alpha = intensity / 100
+  const uniformShare = 1 / orderedYears.length
+  const recentPattern = recentYears.map((_, index) => Math.pow(2, index))
+  const recentPatternTotal = recentPattern.reduce((sum, value) => sum + value, 0)
+  const aggressiveRecentShare = olderYears.length ? 0.9 : 1
+  const aggressiveOlderShare = Math.max(0, 1 - aggressiveRecentShare)
+  const aggressiveShareByYear = new Map()
+
+  olderYears.forEach((year) => {
+    aggressiveShareByYear.set(year, aggressiveOlderShare / Math.max(olderYears.length, 1))
+  })
+  recentYears.forEach((year, index) => {
+    aggressiveShareByYear.set(year, (recentPattern[index] / recentPatternTotal) * aggressiveRecentShare)
+  })
+
+  return new Map(orderedYears.map((year) => {
+    const blendedShare = ((1 - alpha) * uniformShare) + (alpha * (aggressiveShareByYear.get(year) || 0))
+    return [year, blendedShare * orderedYears.length]
+  }))
 }
 
 function formatMetric(value, suffix = '', digits = 2) {

@@ -60,6 +60,15 @@ BEST_PAIR_COARSE_STEP_DAYS = 5
 BEST_PAIR_COARSE_PREFILTER_LIMIT = 24
 BEST_PAIR_REFINE_RADIUS_DAYS = 4
 BEST_PAIR_EXACT_EVAL_LIMIT = 180
+TEMPORALITY_SCORE_MIN_TRADES = 8
+TEMPORALITY_SCORE_PROFIT_WEIGHT = 0.45
+TEMPORALITY_SCORE_PROFIT_FACTOR_WEIGHT = 0.35
+TEMPORALITY_SCORE_DRAWDOWN_WEIGHT = 0.20
+TEMPORALITY_SCORE_TRADE_BONUS_WEIGHT = 0.30
+TEMPORALITY_SCORE_TRADE_BONUS_CAP = 40
+TEMPORALITY_SCORE_DAY_PENALTY_WEIGHT = 0.12
+TEMPORALITY_SCORE_STD_DEV_WEIGHT = 0.75
+SEASONAL_TEST_ONLY_YEARS = {2026}
 
 
 BACKTEST_ALGORITHMS: dict[str, dict[str, Any]] = {}
@@ -364,15 +373,15 @@ PARAMETER_HELP: dict[str, dict[str, dict[str, str]]] = {
 }
 
 
-def list_backtest_algorithms(database_url: str | None = None) -> list[dict[str, Any]]:
+def list_backtest_algorithms(database_url: str | None = None, *, user_id: int | None = None) -> list[dict[str, Any]]:
     algorithms = [build_algorithm_metadata(spec) for spec in BACKTEST_ALGORITHMS.values()]
     if database_url is not None:
-        algorithms.extend(list_custom_backtest_algorithms(database_url))
+        algorithms.extend(list_custom_backtest_algorithms(database_url, user_id=user_id))
     return algorithms
 
 
-def list_custom_backtest_algorithms(database_url: str) -> list[dict[str, Any]]:
-    rows = list_algorithms(database_url)
+def list_custom_backtest_algorithms(database_url: str, *, user_id: int | None = None) -> list[dict[str, Any]]:
+    rows = list_algorithms(database_url, user_id=user_id)
     custom_rows = [
         row
         for row in rows
@@ -630,12 +639,13 @@ def build_parameter_space(
     database_url: str,
     algorithm_id: str,
     dataset_id: str,
+    owner_user_id: int,
     parameter_modes: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
     spec = resolve_algorithm_spec(database_url, algorithm_id)
     metadata_source = build_algorithm_metadata(spec) if "params_class" in spec else spec
     metadata = {item["name"]: item for item in metadata_source["parameters"]}
-    reference_job = find_best_completed_backtest_reference(database_url, algorithm_id, dataset_id)
+    reference_job = find_best_completed_backtest_reference(database_url, algorithm_id, dataset_id, owner_user_id=owner_user_id)
     reference_parameters = ((reference_job or {}).get("result") or {}).get("best_result", {}).get("parameters") or {}
     values_by_name: dict[str, list[Any]] = {}
     requested_summary: dict[str, Any] = {}
@@ -742,7 +752,10 @@ def run_algorithm_backtest_for_spec(spec: dict[str, Any], candles: list[Candle],
     merged_params = {**dict(spec.get("base_params") or {}), **params_dict}
     resolved_params = apply_custom_parameter_aliases(merged_params)
     result = run_custom_strategy_backtest(candles, resolved_params, str(spec.get("engine_name") or "seasonal_strategy"), int(spec.get("history_limit") or 80))
-    return serialize_backtest_result(result, candles)
+    serialized = serialize_backtest_result(result, candles)
+    if str(spec.get("engine_name") or "") == "seasonal_strategy":
+        serialized["metrics"] = _build_temporality_metrics_from_result(result, resolved_params)
+    return serialized
 
 
 def apply_custom_parameter_aliases(params: dict[str, Any]) -> dict[str, Any]:
@@ -1047,6 +1060,7 @@ def find_best_exact_seasonal_pair(
     _report_best_pair_progress(progress_callback, 96.0, "Generando visualizacion final")
     final_result = _run_exact_seasonal_backtest(candles, best_params, include_visualization=True, runtime_candles=runtime_candles)
     serialized = serialize_backtest_result(final_result, candles)
+    serialized["metrics"] = _build_temporality_metrics_from_result(final_result, best_params)
     _report_best_pair_progress(progress_callback, 100.0, "Mejor par resuelto")
     return {
         "period": best_period,
@@ -1063,8 +1077,14 @@ def find_best_exact_seasonal_pair(
 
 def _run_exact_seasonal_metrics(candles: list[Candle], params: dict[str, Any], *, runtime_candles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     result = _run_exact_seasonal_backtest(candles, params, include_visualization=False, runtime_candles=runtime_candles)
+    return _build_temporality_metrics_from_result(result, params)
+
+
+def _build_temporality_metrics_from_result(result: BacktestResult, params: dict[str, Any]) -> dict[str, Any]:
     annualized_profit_pct = _compute_exact_annualized_profit_pct(result.trades, params)
-    return {
+    standard_deviation_pct = _compute_trade_return_std_dev_pct(result.trades, params)
+    period_day_count = _resolve_exact_seasonal_span_days(params)
+    metrics = {
         "initial_capital": sanitize_number(result.initial_capital),
         "final_equity": sanitize_number(result.final_equity),
         "net_profit": sanitize_number(result.net_profit),
@@ -1076,8 +1096,109 @@ def _run_exact_seasonal_metrics(candles: list[Candle], params: dict[str, Any], *
         "losing_trades": int(result.losing_trades),
         "win_rate_pct": sanitize_number(result.win_rate_pct),
         "profit_factor": sanitize_number(result.profit_factor),
+        "standard_deviation_pct": sanitize_number(standard_deviation_pct),
+        "std_dev_score_enabled": bool(params.get("std_dev_score_enabled", False)),
         "avg_trade_pnl": sanitize_number(result.avg_trade_pnl),
         "return_over_drawdown": sanitize_number(result.return_over_drawdown),
+        "period_day_count": period_day_count,
+    }
+    metrics["score"] = sanitize_number(compute_temporality_score(metrics))
+    return metrics
+
+
+def compute_temporality_score(metrics: dict[str, Any], *, min_trades: int = TEMPORALITY_SCORE_MIN_TRADES) -> float:
+    annualized_profit_pct = _coerce_score_number(metrics.get("annualized_profit_pct"), default=math.nan)
+    net_profit_pct = _coerce_score_number(metrics.get("net_profit_pct"))
+    profit_basis = annualized_profit_pct if math.isfinite(annualized_profit_pct) else net_profit_pct
+    max_drawdown_pct = max(_coerce_score_number(metrics.get("max_drawdown_pct")), 0.0)
+    profit_factor = _coerce_score_number(metrics.get("profit_factor"), allow_infinite=True)
+    standard_deviation_pct = max(_coerce_score_number(metrics.get("standard_deviation_pct")), 0.0)
+    std_dev_score_enabled = bool(metrics.get("std_dev_score_enabled", False))
+    total_trades = max(int(metrics.get("total_trades") or 0), 0)
+    period_day_count = max(int(metrics.get("period_day_count") or 0), 0)
+
+    score = (
+        TEMPORALITY_SCORE_PROFIT_WEIGHT * profit_basis
+        + TEMPORALITY_SCORE_PROFIT_FACTOR_WEIGHT * capped_profit_factor(profit_factor) * 100
+        - TEMPORALITY_SCORE_DRAWDOWN_WEIGHT * max_drawdown_pct
+        + TEMPORALITY_SCORE_TRADE_BONUS_WEIGHT * min(total_trades, TEMPORALITY_SCORE_TRADE_BONUS_CAP)
+        - TEMPORALITY_SCORE_DAY_PENALTY_WEIGHT * period_day_count
+    )
+    if net_profit_pct <= 0:
+        score -= 15.0
+    if profit_factor < 1.0:
+        score -= 10.0
+    if std_dev_score_enabled:
+        score -= TEMPORALITY_SCORE_STD_DEV_WEIGHT * standard_deviation_pct
+    if min_trades > 0 and total_trades < min_trades:
+        score -= (min_trades - total_trades) * 1.5
+    return round(score, 8)
+
+
+def capped_profit_factor(value: Any) -> float:
+    numeric = _coerce_score_number(value, allow_infinite=True)
+    if math.isinf(numeric):
+        return 3.0
+    return min(numeric, 3.0)
+
+
+def _coerce_score_number(value: Any, *, default: float = 0.0, allow_infinite: bool = False) -> float:
+    if value is None:
+        return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isinf(numeric):
+        return numeric if allow_infinite else default
+    if not math.isfinite(numeric):
+        return default
+    return numeric
+
+
+def _resolve_weighted_average_intensity(params: dict[str, Any]) -> float:
+    try:
+        numeric = float(params.get("weighted_average_intensity", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(100.0, numeric))
+
+
+def _resolve_trade_calendar_year(trade: Trade) -> int | None:
+    for raw_value in (trade.exit_timestamp, trade.entry_timestamp):
+        normalized = str(raw_value or "").strip().replace("Z", "+00:00")
+        if not normalized:
+            continue
+        try:
+            return datetime.fromisoformat(normalized).year
+        except ValueError:
+            continue
+    return None
+
+
+def _build_recency_weight_map(years: list[int], intensity_pct: float) -> dict[int, float]:
+    if len(years) <= 1 or intensity_pct <= 0:
+        return {year: 1.0 for year in years}
+
+    ordered_years = sorted(years)
+    recent_years = ordered_years[-min(5, len(ordered_years)) :]
+    older_years = ordered_years[: max(0, len(ordered_years) - len(recent_years))]
+    alpha = intensity_pct / 100.0
+    uniform_share = 1.0 / len(ordered_years)
+    recent_pattern = [float(2 ** index) for index, _year in enumerate(recent_years)]
+    recent_pattern_total = sum(recent_pattern)
+    aggressive_recent_share = 0.9 if older_years else 1.0
+    aggressive_older_share = max(0.0, 1.0 - aggressive_recent_share)
+    aggressive_share_by_year: dict[int, float] = {}
+
+    for year in older_years:
+        aggressive_share_by_year[year] = aggressive_older_share / max(len(older_years), 1)
+    for index, year in enumerate(recent_years):
+        aggressive_share_by_year[year] = (recent_pattern[index] / recent_pattern_total) * aggressive_recent_share
+
+    return {
+        year: (((1.0 - alpha) * uniform_share) + (alpha * aggressive_share_by_year.get(year, 0.0))) * len(ordered_years)
+        for year in ordered_years
     }
 
 
@@ -1088,18 +1209,66 @@ def _compute_exact_annualized_profit_pct(trades: list[Trade], params: dict[str, 
     if span_days is None or span_days <= 0:
         return None
 
-    returns: list[float] = []
+    weighted_returns: list[tuple[float, int | None]] = []
     for trade in trades:
         trade_return_pct = compute_trade_return_pct(trade)
         if trade_return_pct is not None and math.isfinite(trade_return_pct):
-            returns.append(trade_return_pct)
-    if not returns:
+            weighted_returns.append((trade_return_pct, _resolve_trade_calendar_year(trade)))
+    if not weighted_returns:
         return None
 
-    period_return = (sum(returns) / len(returns)) / 100.0
+    weighted_average_enabled = bool(params.get("weighted_average_enabled", False))
+    weighted_average_intensity = _resolve_weighted_average_intensity(params)
+    if weighted_average_enabled and weighted_average_intensity > 0:
+        years = sorted({year for _trade_return_pct, year in weighted_returns if year is not None})
+        weights_by_year = _build_recency_weight_map(years, weighted_average_intensity)
+        weighted_total = 0.0
+        total_weight = 0.0
+        for trade_return_pct, year in weighted_returns:
+            weight = weights_by_year.get(year, 1.0)
+            weighted_total += trade_return_pct * weight
+            total_weight += weight
+        average_return_pct = weighted_total / total_weight if total_weight > 0 else 0.0
+    else:
+        average_return_pct = sum(trade_return_pct for trade_return_pct, _year in weighted_returns) / len(weighted_returns)
+
+    period_return = average_return_pct / 100.0
     if period_return <= -1:
         return -100.0
     return (math.pow(1 + period_return, 365 / span_days) - 1) * 100.0
+
+
+def _compute_trade_return_std_dev_pct(trades: list[Trade], params: dict[str, Any]) -> float | None:
+    weighted_returns: list[tuple[float, int | None]] = []
+    for trade in trades:
+        trade_return_pct = compute_trade_return_pct(trade)
+        if trade_return_pct is not None and math.isfinite(trade_return_pct):
+            weighted_returns.append((trade_return_pct, _resolve_trade_calendar_year(trade)))
+    if not weighted_returns:
+        return None
+    if len(weighted_returns) == 1:
+        return 0.0
+
+    weighted_average_enabled = bool(params.get("weighted_average_enabled", False))
+    weighted_average_intensity = _resolve_weighted_average_intensity(params)
+    if weighted_average_enabled and weighted_average_intensity > 0:
+        years = sorted({year for _trade_return_pct, year in weighted_returns if year is not None})
+        weights_by_year = _build_recency_weight_map(years, weighted_average_intensity)
+    else:
+        weights_by_year = {}
+
+    weighted_total = 0.0
+    total_weight = 0.0
+    for trade_return_pct, year in weighted_returns:
+        weight = weights_by_year.get(year, 1.0)
+        weighted_total += trade_return_pct * weight
+        total_weight += weight
+    if total_weight <= 0:
+        return None
+
+    average_return = weighted_total / total_weight
+    variance = sum((weights_by_year.get(year, 1.0)) * math.pow(value - average_return, 2) for value, year in weighted_returns) / total_weight
+    return math.sqrt(max(variance, 0.0))
 
 
 def _resolve_exact_seasonal_span_days(params: dict[str, Any]) -> int | None:
@@ -1135,9 +1304,9 @@ def _resolve_exact_seasonal_span_days(params: dict[str, Any]) -> int | None:
 
 def rank_best_pair_metrics(metrics: dict[str, Any]) -> tuple[float, float, float]:
     return (
+        float(metrics.get("score") or 0.0),
         float(metrics.get("annualized_profit_pct") or 0.0),
         float(metrics.get("profit_factor") or 0.0),
-        float(metrics.get("net_profit_pct") or 0.0),
     )
 
 
@@ -1648,6 +1817,21 @@ def sanitize_number(value: Any) -> float | None:
     return round(number, 8)
 
 
+def exclude_test_only_year_candles(candles: list[Candle], excluded_years: set[int] | None = None) -> list[Candle]:
+    blocked_years = excluded_years or SEASONAL_TEST_ONLY_YEARS
+    filtered: list[Candle] = []
+    for candle in candles:
+        try:
+            candle_year = datetime.fromisoformat(str(candle.timestamp).strip().replace("Z", "+00:00")).year
+        except ValueError:
+            filtered.append(candle)
+            continue
+        if candle_year in blocked_years:
+            continue
+        filtered.append(candle)
+    return filtered
+
+
 def compute_trade_return_pct(trade: Trade) -> float | None:
     quantity = float(getattr(trade, "quantity", 0.0) or 0.0)
     entry_price = float(getattr(trade, "entry_price", 0.0) or 0.0)
@@ -1674,12 +1858,13 @@ class BacktestJobRunner:
         self._lock = threading.Lock()
         mark_inflight_backtest_jobs_interrupted(database_url)
 
-    def create_job(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_job(self, payload: dict[str, Any], *, owner_user_id: int) -> dict[str, Any]:
         normalized = normalize_job_payload({**payload, "database_url": self._database_url})
         requested_parameters, combinations, reference_job = build_parameter_space(
             self._database_url,
             normalized["algorithm_id"],
             str(normalized["dataset"].get("id") or ""),
+            owner_user_id,
             normalized["parameters"],
         )
         job_id = uuid.uuid4().hex
@@ -1692,27 +1877,28 @@ class BacktestJobRunner:
         create_backtest_job(
             self._database_url,
             job_id=job_id,
+            owner_user_id=owner_user_id,
             algorithm_id=normalized["algorithm_id"],
             dataset=normalized["dataset"],
             request_payload=request_payload,
         )
-        thread = threading.Thread(target=self._run_job, args=(job_id, combinations), name=f"backtest-job-{job_id}", daemon=True)
+        thread = threading.Thread(target=self._run_job, args=(job_id, owner_user_id, combinations), name=f"backtest-job-{job_id}", daemon=True)
         with self._lock:
             self._threads[job_id] = thread
         thread.start()
-        job = get_backtest_job(self._database_url, job_id)
+        job = get_backtest_job(self._database_url, job_id, owner_user_id=owner_user_id)
         if job is None:
             raise ValueError("No se pudo crear el job de backtesting")
         return job
 
-    def promote_job(self, job_id: str, custom_name: str = "") -> dict[str, Any]:
-        job = get_backtest_job(self._database_url, job_id)
+    def promote_job(self, job_id: str, *, owner_user_id: int, custom_name: str = "") -> dict[str, Any]:
+        job = get_backtest_job(self._database_url, job_id, owner_user_id=owner_user_id)
         if job is None:
             raise ValueError("Job no encontrado")
         if job["status"] != "completed":
             raise ValueError("Solo puedes guardar un backtest completado")
         if job.get("created_algorithm_slug"):
-            existing = get_backtest_job(self._database_url, job_id)
+            existing = get_backtest_job(self._database_url, job_id, owner_user_id=owner_user_id)
             if existing is not None and existing.get("created_algorithm_slug"):
                 slug = str(existing["created_algorithm_slug"])
                 raise ValueError(f"Este job ya fue guardado como variante: {slug}")
@@ -1731,6 +1917,7 @@ class BacktestJobRunner:
         algorithm = create_algorithm_variant(
             self._database_url,
             source_job_id=job_id,
+            owner_user_id=owner_user_id,
             slug=f"{job['algorithm_id']}-{symbol.lower()}-bt-{timestamp_suffix}",
             name=(custom_name.strip() or default_name),
             description=f"Variante creada desde backtesting sobre {symbol} {dataset['timeframe']}.",
@@ -1745,9 +1932,9 @@ class BacktestJobRunner:
         )
         return algorithm
 
-    def _run_job(self, job_id: str, combinations: list[dict[str, Any]]) -> None:
+    def _run_job(self, job_id: str, owner_user_id: int, combinations: list[dict[str, Any]]) -> None:
         try:
-            job = get_backtest_job(self._database_url, job_id)
+            job = get_backtest_job(self._database_url, job_id, owner_user_id=owner_user_id)
             if job is None:
                 return
             request_payload = job["request"]
@@ -1756,7 +1943,7 @@ class BacktestJobRunner:
             csv_path = str(request_payload["csv_path"])
             mark_backtest_job_started(self._database_url, job_id)
             update_backtest_job_progress(self._database_url, job_id, 1.0, "Cargando dataset")
-            candles = load_ohlcv_csv(csv_path)
+            candles = exclude_test_only_year_candles(load_ohlcv_csv(csv_path))
             if not candles:
                 raise ValueError("El dataset seleccionado no contiene velas")
             train_test = request_payload["train_test"]

@@ -1,0 +1,12 @@
+[Unit]
+Description=SimpleSeasonal Daily Batch Automation
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+User=facundo
+WorkingDirectory=/opt/work/modeloIA01
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/work/modeloIA01/.env
+ExecStart=/opt/work/modeloIA01/.venv/bin/python /opt/work/modeloIA01/backend/batch_automation_runner.py

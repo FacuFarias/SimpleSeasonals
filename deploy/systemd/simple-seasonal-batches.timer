@@ -1,0 +1,10 @@
+[Unit]
+Description=Run SimpleSeasonal daily batch automation at 13:00 UTC
+
+[Timer]
+OnCalendar=*-*-* 13:00:00 UTC
+Persistent=true
+Unit=simple-seasonal-batches.service
+
+[Install]
+WantedBy=timers.target

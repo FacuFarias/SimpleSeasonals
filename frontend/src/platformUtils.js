@@ -1,12 +1,39 @@
+import { getIntlLocale } from './i18n'
+
 export const INITIAL_TELEGRAM = {
   enabled: false,
   has_bot_token: false,
   chats: [],
 }
 
+export const INITIAL_EMAIL_SETTINGS = {
+  enabled: false,
+  subject_prefix: 'SimpleSeasonal',
+  recipients: [],
+}
+
 export const INITIAL_CHAT_FORM = {
   name: '',
   chat_id: '',
+}
+
+export const INITIAL_EMAIL_RECIPIENT_FORM = {
+  name: '',
+  email: '',
+}
+
+export const INITIAL_USER_FORM = {
+  name: '',
+  slug: '',
+  role: 'user',
+  account_tier: 'normal',
+  email: '',
+  password: '',
+}
+
+export const INITIAL_LOGIN_FORM = {
+  identifier: '',
+  password: '',
 }
 
 export const ALGORITHM_TABLE_STORAGE_KEY = 'algorithm-table-columns'
@@ -49,7 +76,7 @@ export function formatTimestamp(timestamp) {
   if (Number.isNaN(date.getTime())) {
     return '--'
   }
-  return date.toLocaleString('es-AR', {
+  return date.toLocaleString(getIntlLocale(), {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',

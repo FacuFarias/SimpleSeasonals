@@ -2,13 +2,106 @@ const JSON_HEADERS = {
   'Content-Type': 'application/json',
 }
 
+let currentRequestLocale = 'es'
+
+export function setApiLocale(locale) {
+  currentRequestLocale = String(locale || 'es').trim() || 'es'
+}
+
 async function request(path, options = {}) {
-  const response = await fetch(path, options)
+  const response = await fetch(path, {
+    credentials: 'include',
+    ...options,
+    headers: {
+      'Accept-Language': currentRequestLocale,
+      'X-Locale': currentRequestLocale,
+      ...(options.headers || {}),
+    },
+  })
   if (!response.ok) {
-    const message = await response.text()
-    throw new Error(message || `Request failed: ${response.status}`)
+    const rawMessage = await response.text()
+    let payload = null
+    try {
+      payload = rawMessage ? JSON.parse(rawMessage) : null
+    } catch {
+      payload = null
+    }
+    const message = payload && typeof payload.error === 'string' ? payload.error : rawMessage
+    const error = new Error(message || `Request failed: ${response.status}`)
+    error.status = response.status
+    if (payload) {
+      error.payload = payload
+    }
+    throw error
+  }
+  if (response.status === 204) {
+    return null
   }
   return response.json()
+}
+
+export function fetchAuthSession() {
+  return request('/api/auth/session')
+}
+
+export function loginUser(payload) {
+  return request('/api/auth/login', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function logoutUser() {
+  return request('/api/auth/logout', {
+    method: 'POST',
+  })
+}
+
+export function fetchUsersContext() {
+  return request('/api/users/context')
+}
+
+export function createUser(payload) {
+  return request('/api/users', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateUser(userId, payload) {
+  return request(`/api/users/${userId}`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchBillingStatus() {
+  return request('/api/billing/status')
+}
+
+export function createBillingCheckout(payload) {
+  return request('/api/billing/checkout', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function cancelBillingSubscription() {
+  return request('/api/billing/cancel', {
+    method: 'POST',
+  })
+}
+
+export function activateBillingSubscriptionDev(payload = {}) {
+  return request('/api/billing/dev/activate', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
 }
 
 export function fetchAlgorithms() {
@@ -118,6 +211,48 @@ export function pingTelegram(payload) {
   })
 }
 
+export function fetchEmailSettings() {
+  return request('/api/settings/email')
+}
+
+export function saveEmailSettings(payload) {
+  return request('/api/settings/email', {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function createEmailRecipient(payload) {
+  return request('/api/settings/email/recipients', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateEmailRecipient(id, payload) {
+  return request(`/api/settings/email/recipients/${id}`, {
+    method: 'PATCH',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function deleteEmailRecipient(id) {
+  return request(`/api/settings/email/recipients/${id}`, {
+    method: 'DELETE',
+  })
+}
+
+export function pingEmail(payload) {
+  return request('/api/settings/email/ping', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
 export function fetchSignals(limit = 30) {
   return request(`/api/signals?limit=${limit}`)
 }
@@ -180,6 +315,24 @@ export function createBatchTag(payload) {
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify(payload),
+  })
+}
+
+export function fetchBatchAutomationStatus() {
+  return request('/api/batches/automation/status')
+}
+
+export function updateBatchAutomationConfig(payload) {
+  return request('/api/batches/automation/config', {
+    method: 'PATCH',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  })
+}
+
+export function runBatchAutomation() {
+  return request('/api/batches/automation/run', {
+    method: 'POST',
   })
 }
 

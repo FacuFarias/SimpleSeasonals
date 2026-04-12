@@ -1,11 +1,16 @@
 ﻿from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
 import websocket
+import yfinance as yf
+
+from backend.backtesting_python.download_yahoo_ohlcv import normalize_interval, normalize_timestamp
 
 
 @dataclass(slots=True)
@@ -81,3 +86,54 @@ class BinanceFuturesClient:
             volume=float(kline["v"]),
             is_closed=bool(kline["x"]),
         )
+
+
+class YahooFinanceClient:
+    def __init__(self, symbol: str, timeframe: str) -> None:
+        self._symbol = symbol.upper()
+        self._timeframe = timeframe.lower()
+        self._interval_label, self._yf_interval = normalize_interval(self._timeframe)
+
+    def fetch_klines(self, limit: int = 300) -> list[dict[str, Any]]:
+        response = yf.download(
+            self._symbol,
+            period=self._resolve_period(limit),
+            interval=self._yf_interval,
+            auto_adjust=True,
+            progress=False,
+            threads=False,
+        )
+        if response.empty:
+            return []
+
+        if getattr(response.columns, "nlevels", 1) > 1:
+            response.columns = response.columns.get_level_values(0)
+
+        candles: list[dict[str, Any]] = []
+        for timestamp_value, row in response.tail(limit).iterrows():
+            timestamp_iso = normalize_timestamp(timestamp_value)
+            timestamp_dt = datetime.fromisoformat(timestamp_iso)
+            if timestamp_dt.tzinfo is None:
+                timestamp_dt = timestamp_dt.replace(tzinfo=timezone.utc)
+            else:
+                timestamp_dt = timestamp_dt.astimezone(timezone.utc)
+            timestamp_ms = int(timestamp_dt.timestamp() * 1000)
+            candles.append(
+                {
+                    "open_time": timestamp_ms,
+                    "open": float(row["Open"]),
+                    "high": float(row["High"]),
+                    "low": float(row["Low"]),
+                    "close": float(row["Close"]),
+                    "volume": float(row["Volume"]),
+                    "close_time": timestamp_ms,
+                    "is_closed": True,
+                }
+            )
+        return candles
+
+    def _resolve_period(self, limit: int) -> str:
+        if self._interval_label == "1d":
+            required_years = max(2, math.ceil(max(limit, 1) / 240) + 1)
+            return f"{required_years}y"
+        return "60d"

@@ -1,22 +1,772 @@
 {
+  "automation": {
+    "last_run_error": "1 batch(es) con error",
+    "last_run_finished_at": "2026-04-08T22:58:03.262974+00:00",
+    "last_run_started_at": "2026-04-08T22:57:51.494506+00:00",
+    "last_run_status": "error",
+    "last_run_summary": {
+      "enabled_batches": 15,
+      "error_count": 1,
+      "finished_at": "2026-04-08T22:58:03.262974+00:00",
+      "results": [
+        {
+          "path": "backend/data/stocks/ADI_1d_yahoo.csv",
+          "row_count": 11609,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "ADI"
+        },
+        {
+          "path": "backend/data/stocks/ASML_1d_yahoo.csv",
+          "row_count": 7818,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "ASML"
+        },
+        {
+          "path": "backend/data/stocks/ASML_30m_yahoo.csv",
+          "row_count": 533,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "ASML"
+        },
+        {
+          "path": "backend/data/stocks/VEEV_1d_yahoo.csv",
+          "row_count": 3137,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "VEEV"
+        },
+        {
+          "path": "backend/data/stocks/CERT_1d_yahoo.csv",
+          "row_count": 1335,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "CERT"
+        },
+        {
+          "path": "backend/data/stocks/RXRX_1d_yahoo.csv",
+          "row_count": 1250,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "RXRX"
+        },
+        {
+          "path": "backend/data/stocks/SDGR_1d_yahoo.csv",
+          "row_count": 1550,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "SDGR"
+        },
+        {
+          "path": "backend/data/stocks/TEM_1d_yahoo.csv",
+          "row_count": 454,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "TEM"
+        },
+        {
+          "path": "backend/data/stocks/TEM_30m_yahoo.csv",
+          "row_count": 533,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "TEM"
+        },
+        {
+          "path": "backend/data/stocks/AMWL_1d_yahoo.csv",
+          "row_count": 1395,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "AMWL"
+        },
+        {
+          "path": "backend/data/stocks/TDOC_1d_yahoo.csv",
+          "row_count": 2709,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "TDOC"
+        },
+        {
+          "path": "backend/data/stocks/UNH_1d_yahoo.csv",
+          "row_count": 10448,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "UNH"
+        },
+        {
+          "path": "backend/data/stocks/MDRX_1d_yahoo.csv",
+          "row_count": 6716,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "MDRX"
+        },
+        {
+          "error": "float() argument must be a string or a real number, not 'Series'",
+          "path": "backend/data/stocks/PHG_1d_yahoo.csv",
+          "source": "yahoo",
+          "status": "error",
+          "symbol": "PHG"
+        },
+        {
+          "path": "backend/data/stocks/MCK_1d_yahoo.csv",
+          "row_count": 7903,
+          "source": "yahoo",
+          "status": "success",
+          "symbol": "MCK"
+        }
+      ],
+      "skipped_count": 0,
+      "started_at": "2026-04-08T22:57:51.494506+00:00",
+      "success_count": 14,
+      "total_batches": 51
+    },
+    "schedule_time_utc": "13:00"
+  },
   "items": {
+    "backend/data/stocks/ADI_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "1980-03-17T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:52.071697+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 1285522,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/ADI_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "ADI",
+          "resolved_symbol": "ADI",
+          "row_count": 11609,
+          "source": "yahoo",
+          "symbol": "ADI",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:53.445716+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 11609,
+        "status": "success"
+      },
+      "tags": [
+        "SUPLAI"
+      ]
+    },
+    "backend/data/stocks/ALO.PA_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
+      "tags": []
+    },
+    "backend/data/stocks/AMWL_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2020-09-17T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:57.896921+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 137824,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/AMWL_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "AMWL",
+          "resolved_symbol": "AMWL",
+          "row_count": 1395,
+          "source": "yahoo",
+          "symbol": "AMWL",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:58.336499+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 1395,
+        "status": "success"
+      },
+      "tags": [
+        "HIT",
+        "BADXLONG"
+      ]
+    },
     "backend/data/stocks/AMZN_30m_yahoo.csv": {
+      "automation": {
+        "enabled": false,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
       "tags": [
         "TECH"
+      ]
+    },
+    "backend/data/stocks/ASML_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "1995-03-15T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:53.474107+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 859147,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/ASML_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "ASML",
+          "resolved_symbol": "ASML",
+          "row_count": 7818,
+          "source": "yahoo",
+          "symbol": "ASML",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:54.524668+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 7818,
+        "status": "success"
+      },
+      "tags": [
+        "SUPLAI"
+      ]
+    },
+    "backend/data/stocks/ASML_30m_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T19:30:00+00:00",
+          "dataset_start": "2026-02-09T14:30:00+00:00",
+          "download_end": "2026-04-08T22:57:54.541811+00:00",
+          "download_start": "2026-02-09T22:57:54.541811+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 55329,
+          "interval": "30m",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/ASML_30m_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "ASML",
+          "resolved_symbol": "ASML",
+          "row_count": 533,
+          "source": "yahoo",
+          "symbol": "ASML",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:55.032645+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 533,
+        "status": "success"
+      },
+      "tags": []
+    },
+    "backend/data/stocks/BABA_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
+      "tags": [
+        "BIG TECH"
       ]
     },
     "backend/data/stocks/BABA_30m_yahoo.csv": {
+      "automation": {
+        "enabled": false,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
       "tags": [
         "TECH"
       ]
     },
+    "backend/data/stocks/CERT_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2020-12-11T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:55.672884+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 144196,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/CERT_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "CERT",
+          "resolved_symbol": "CERT",
+          "row_count": 1335,
+          "source": "yahoo",
+          "symbol": "CERT",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:56.357587+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 1335,
+        "status": "success"
+      },
+      "tags": [
+        "HIT",
+        "BADXLONG",
+        "NOT REGULAR"
+      ]
+    },
+    "backend/data/stocks/MCK_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "1994-11-10T00:00:00+00:00",
+          "download_end": "2026-04-08T22:58:01.948549+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 870821,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/MCK_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "MCK",
+          "resolved_symbol": "MCK",
+          "row_count": 7903,
+          "source": "yahoo",
+          "symbol": "MCK",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:58:03.244280+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 7903,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
+      ]
+    },
+    "backend/data/stocks/MDRX_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-07T00:00:00+00:00",
+          "dataset_start": "1999-07-26T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:59.972147+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 722241,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/MDRX_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "MDRX",
+          "resolved_symbol": "MDRX",
+          "row_count": 6716,
+          "source": "yahoo",
+          "symbol": "MDRX",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:58:00.977381+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 6716,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
+      ]
+    },
     "backend/data/stocks/MSFT_30m_yahoo.csv": {
+      "automation": {
+        "enabled": false,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
       "tags": [
         "TECH"
+      ]
+    },
+    "backend/data/stocks/ORCL_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
+      "tags": [
+        "HIT",
+        "TECH",
+        "BIG TECH"
+      ]
+    },
+    "backend/data/stocks/PHG_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "float() argument must be a string or a real number, not 'Series'",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 0,
+        "status": "error"
+      },
+      "tags": [
+        "HIT",
+        "BIG TECH",
+        "NOT REGULAR"
+      ]
+    },
+    "backend/data/stocks/RXRX_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2021-04-16T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:56.364115+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 133590,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/RXRX_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "RXRX",
+          "resolved_symbol": "RXRX",
+          "row_count": 1250,
+          "source": "yahoo",
+          "symbol": "RXRX",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:56.807567+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 1250,
+        "status": "success"
+      },
+      "tags": [
+        "HIT",
+        "BADXLONG"
+      ]
+    },
+    "backend/data/stocks/SDGR_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2020-02-06T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:56.813469+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 164596,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/SDGR_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "SDGR",
+          "resolved_symbol": "SDGR",
+          "row_count": 1550,
+          "source": "yahoo",
+          "symbol": "SDGR",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:57.188550+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 1550,
+        "status": "success"
+      },
+      "tags": [
+        "HIT",
+        "NOT REGULAR",
+        "BADXLONG"
+      ]
+    },
+    "backend/data/stocks/SPY_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {},
+        "error": "",
+        "ran_at": "",
+        "row_count": 0,
+        "status": "idle"
+      },
+      "tags": []
+    },
+    "backend/data/stocks/TDOC_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2015-06-30T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:58.343217+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 282318,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/TDOC_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "TDOC",
+          "resolved_symbol": "TDOC",
+          "row_count": 2709,
+          "source": "yahoo",
+          "symbol": "TDOC",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:58.962471+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 2709,
+        "status": "success"
+      },
+      "tags": [
+        "HIT",
+        "BADXLONG"
+      ]
+    },
+    "backend/data/stocks/TEM_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2024-06-14T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:57.195525+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 47440,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/TEM_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "TEM",
+          "resolved_symbol": "TEM",
+          "row_count": 454,
+          "source": "yahoo",
+          "symbol": "TEM",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:57.491536+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 454,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
+      ]
+    },
+    "backend/data/stocks/TEM_30m_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T19:30:00+00:00",
+          "dataset_start": "2026-02-09T14:30:00+00:00",
+          "download_end": "2026-04-08T22:57:57.497235+00:00",
+          "download_start": "2026-02-09T22:57:57.497235+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 56962,
+          "interval": "30m",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/TEM_30m_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "TEM",
+          "resolved_symbol": "TEM",
+          "row_count": 533,
+          "source": "yahoo",
+          "symbol": "TEM",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:57.891518+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 533,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
+      ]
+    },
+    "backend/data/stocks/UNH_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "1984-10-17T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:58.970919+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 1162687,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/UNH_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "UNH",
+          "resolved_symbol": "UNH",
+          "row_count": 10448,
+          "source": "yahoo",
+          "symbol": "UNH",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:59.948427+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 10448,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
+      ]
+    },
+    "backend/data/stocks/VEEV_1d_yahoo.csv": {
+      "automation": {
+        "enabled": true,
+        "start_month": ""
+      },
+      "last_result": {
+        "details": {
+          "dataset_end": "2026-04-08T00:00:00+00:00",
+          "dataset_start": "2013-10-16T00:00:00+00:00",
+          "download_end": "2026-04-08T22:57:55.037426+00:00",
+          "download_start": "1900-01-01T00:00:00+00:00",
+          "downloaded": true,
+          "exists": true,
+          "file_size_bytes": 332784,
+          "interval": "1d",
+          "intraday_limit_days": 60,
+          "path": "backend/data/stocks/VEEV_1d_yahoo.csv",
+          "recommended_intraday_days": 58,
+          "requested_symbol": "VEEV",
+          "resolved_symbol": "VEEV",
+          "row_count": 3137,
+          "source": "yahoo",
+          "symbol": "VEEV",
+          "symbol_was_resolved": false,
+          "updated_at": "2026-04-08T22:57:55.663618+00:00",
+          "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga usa una ventana segura de 58 dias."
+        },
+        "error": "",
+        "ran_at": "2026-04-08T22:57:52.071669+00:00",
+        "row_count": 3137,
+        "status": "success"
+      },
+      "tags": [
+        "HIT"
       ]
     }
   },
   "registry": [
+    "BADXLONG",
+    "BIG TECH",
+    "HIT",
+    "NOT REGULAR",
+    "SUPLAI",
     "TECH"
   ]
 }

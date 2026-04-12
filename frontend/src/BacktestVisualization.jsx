@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createChart } from 'lightweight-charts'
 import TradeReturnsPanel from './components/TradeReturnsPanel'
+import { usePlatformData } from './PlatformContext'
 
 const RANGE_OPTIONS = [
   { id: '1y', label: '1A' },
@@ -10,13 +11,18 @@ const RANGE_OPTIONS = [
 ]
 
 const MANUAL_COMMISSION_PCT = 0.04
+const CURRENT_CALENDAR_YEAR = new Date().getUTCFullYear()
+const DEFAULT_WEIGHTED_AVERAGE_INTENSITY = 50
+const STD_DEV_SCORE_WEIGHT = 0.75
 
-export default function BacktestVisualization({ segments, defaultSegment = 'full', seasonalVisualization = null, layoutVersion = 'expanded', manualSelectionRequestId = 0, onManualPeriodChange = null, onBestPairRequest = null, bestPairLoading = false, bestPairProgressPct = 0, onDisplayedTradesChange = null }) {
+export default function BacktestVisualization({ segments, defaultSegment = 'full', seasonalVisualization = null, weightedAverageConfig = null, scoreConfig = null, onWeightedAverageConfigChange = null, onScoreConfigChange = null, layoutVersion = 'expanded', manualSelectionRequestId = 0, onManualPeriodChange = null, onBestPairRequest = null, bestPairLoading = false, bestPairProgressPct = 0, onDisplayedTradesChange = null, onVisibleCandlesChange = null, referenceCandles = null, isDataLoading = false, isBackgroundLoading = false, loadingLabel = '' }) {
+  const { t } = usePlatformData()
   const segmentEntries = Object.entries(segments || {}).filter(([, value]) => value?.candles?.length)
   const [selectedSegment, setSelectedSegment] = useState(defaultSegment)
   const [range, setRange] = useState('5y')
   const [customRange, setCustomRange] = useState({ start: '', end: '' })
   const [manualSelectionState, setManualSelectionState] = useState({ armed: false, period: null, generatedSegment: null })
+  const [showCurrentYearSeries, setShowCurrentYearSeries] = useState(false)
 
   useEffect(() => {
     if (segmentEntries.some(([key]) => key === selectedSegment)) {
@@ -32,12 +38,23 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
   const filtered = useMemo(() => filterVisualizationByRange(currentSegment, range, customRange), [currentSegment, range, customRange])
   const visibleRange = useMemo(() => getCandlesBounds(filtered?.candles), [filtered])
   const activeSegment = manualSelectionState.generatedSegment || filtered
+  const overlayReferenceCandles = useMemo(
+    () => (Array.isArray(referenceCandles) && referenceCandles.length ? referenceCandles : (segments?.full?.candles || currentSegment?.candles || [])),
+    [referenceCandles, segments, currentSegment],
+  )
+  const currentYearSeries = useMemo(() => buildCalendarYearSeries(overlayReferenceCandles, CURRENT_CALENDAR_YEAR), [overlayReferenceCandles])
+  const averageSeries = useMemo(() => buildSeasonalAverageSeries(filtered?.candles || [], weightedAverageConfig), [filtered, weightedAverageConfig])
+  const resolvedWeightedAverageConfig = useMemo(() => resolveWeightedAverageConfig(weightedAverageConfig), [weightedAverageConfig])
+  const currentYearCorrelation = useMemo(() => buildSeriesCorrelation(averageSeries, currentYearSeries), [averageSeries, currentYearSeries])
   const activeSeasonalVisualization = useMemo(
     () => (manualSelectionState.period ? buildManualSeasonalVisualization(manualSelectionState.period) : seasonalVisualization),
     [manualSelectionState.period, seasonalVisualization],
   )
   const displayedEquityCurve = useMemo(() => resolveDisplayedEquityCurve(activeSegment), [activeSegment])
-  const summary = useMemo(() => buildVisualizationSummary({ ...activeSegment, equity_curve: displayedEquityCurve }, activeSeasonalVisualization), [activeSegment, displayedEquityCurve, activeSeasonalVisualization])
+  const summary = useMemo(
+    () => buildVisualizationSummary({ ...activeSegment, equity_curve: displayedEquityCurve }, activeSeasonalVisualization, scoreConfig, weightedAverageConfig),
+    [activeSegment, displayedEquityCurve, activeSeasonalVisualization, scoreConfig, weightedAverageConfig],
+  )
 
   useEffect(() => {
     if (!manualSelectionRequestId) {
@@ -53,6 +70,10 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
   useEffect(() => {
     onDisplayedTradesChange?.(Array.isArray(activeSegment?.trades) ? activeSegment.trades : [])
   }, [activeSegment?.trades, onDisplayedTradesChange])
+
+  useEffect(() => {
+    onVisibleCandlesChange?.(Array.isArray(filtered?.candles) ? filtered.candles : [])
+  }, [filtered?.candles, onVisibleCandlesChange])
 
   useEffect(() => {
     setManualSelectionState((current) => ({ ...current, period: null, generatedSegment: null, armed: false }))
@@ -80,6 +101,13 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
     setRange(rangeOptions.some((option) => option.id === '5y') ? '5y' : rangeOptions[0]?.id || '1y')
   }, [range, rangeOptions])
 
+  useEffect(() => {
+    if (!showCurrentYearSeries || currentYearSeries.length) {
+      return
+    }
+    setShowCurrentYearSeries(false)
+  }, [showCurrentYearSeries, currentYearSeries])
+
   if (!currentSegment) {
     return null
   }
@@ -87,8 +115,14 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
   return (
     <section className="strategy-report-panel backtest-visualization-panel">
       <div className="panel-header compact">
-        <h2>Visualizacion</h2>
+        <h2>{t('visualization.title')}</h2>
         <div className="panel-header-actions">
+          {isBackgroundLoading && loadingLabel ? (
+            <span className="visualization-loading-chip" role="status" aria-live="polite">
+              <span className="loading-wheel-spinner best-pair-spinner" aria-hidden="true" />
+              {loadingLabel}
+            </span>
+          ) : null}
           {onBestPairRequest ? (
             <button
               type="button"
@@ -101,18 +135,70 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
                 }
               }}
               disabled={bestPairLoading || !visibleRange.start || !visibleRange.end}
-              title="Crear mejores pares para el rango visible"
+              title={t('visualization.createBestPairsTitle')}
             >
               {bestPairLoading ? (
                 <span className="best-pair-button-state">
                   <span className="best-pair-spinner" aria-hidden="true" />
-                  {`Creando ${Math.round(Number(bestPairProgressPct) || 0)}%`}
+                  {t('visualization.creatingBestPairs', { progress: Math.round(Number(bestPairProgressPct) || 0) })}
                 </span>
-              ) : 'Crear mejores pares'}
+              ) : t('visualization.createBestPairs')}
             </button>
           ) : null}
+          <button
+            type="button"
+            className={`compact-action-button seasonal-year-toggle-button ${showCurrentYearSeries ? 'active' : ''}`}
+            onClick={() => setShowCurrentYearSeries((current) => !current)}
+            disabled={!currentYearSeries.length}
+            aria-pressed={showCurrentYearSeries}
+            title={currentYearSeries.length
+              ? t('visualization.showCurrentYear', { year: CURRENT_CALENDAR_YEAR })
+              : t('visualization.noCurrentYearData', { year: CURRENT_CALENDAR_YEAR })}
+          >
+            {String(CURRENT_CALENDAR_YEAR)}
+          </button>
+          {showCurrentYearSeries ? (
+            <span className="seasonal-correlation-badge" title={t('visualization.partialCorrelation', { year: CURRENT_CALENDAR_YEAR })}>
+              {t('visualization.partialCorrelationBadge', {
+                year: String(CURRENT_CALENDAR_YEAR),
+                value: formatCorrelationValue(currentYearCorrelation),
+              })}
+            </span>
+          ) : null}
+          <div className="seasonal-weighted-average-toolbar">
+            <label className="seasonal-weighted-average-toggle" title={t('visualization.weightedTitle')}>
+              <span>{t('visualization.weighted')}</span>
+              <span className="toggle">
+                <input
+                  type="checkbox"
+                  checked={resolvedWeightedAverageConfig.enabled}
+                  onChange={(event) => onWeightedAverageConfigChange?.((current) => ({
+                    ...current,
+                    enabled: event.target.checked,
+                  }))}
+                />
+                <span className="toggle-track" />
+              </span>
+            </label>
+            {resolvedWeightedAverageConfig.enabled ? (
+              <label className="seasonal-weighted-average-range" title={t('visualization.weightedIntensity')}>
+                <span>{`${resolvedWeightedAverageConfig.intensity}%`}</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={resolvedWeightedAverageConfig.intensity}
+                  onChange={(event) => onWeightedAverageConfigChange?.((current) => ({
+                    ...current,
+                    intensity: sanitizeWeightedAverageIntensity(event.target.value),
+                  }))}
+                />
+              </label>
+            ) : null}
+          </div>
           {segmentEntries.length > 1 ? (
-            <div className="view-switch" role="tablist" aria-label="Segmento de backtest">
+            <div className="view-switch" role="tablist" aria-label={t('visualization.segment')}>
               {segmentEntries.map(([key]) => (
                 <button key={key} type="button" className={`view-switch-button ${selectedSegment === key ? 'active' : ''}`} onClick={() => setSelectedSegment(key)}>
                   {segmentLabel(key)}
@@ -120,7 +206,7 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
               ))}
             </div>
           ) : null}
-          <div className="range-switch" role="tablist" aria-label="Periodo simulado">
+          <div className="range-switch" role="tablist" aria-label={t('visualization.period')}>
             {rangeOptions.map((option) => (
               <button key={option.id} type="button" className={`range-switch-button ${range === option.id ? 'active' : ''}`} onClick={() => setRange(option.id)}>
                 {option.label}
@@ -133,7 +219,7 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
       {range === 'custom' ? (
         <div className="backtest-custom-range-row">
           <label className="chart-control compact-control backtest-date-control">
-            <span>Desde</span>
+            <span>{t('visualization.from')}</span>
             <input
               type="date"
               min={segmentBounds.start}
@@ -143,7 +229,7 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
             />
           </label>
           <label className="chart-control compact-control backtest-date-control">
-            <span>Hasta</span>
+            <span>{t('visualization.to')}</span>
             <input
               type="date"
               min={customRange.start || segmentBounds.start}
@@ -156,11 +242,13 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
       ) : null}
 
       <div className="chart-summary-grid report-grid">
-        <SummaryCard label="Profit %" value={summary.netProfitPct} tone={summary.profitTone} />
-        <SummaryCard label="Annualized profit" value={summary.annualizedProfitPct} tone={summary.annualizedProfitTone} />
-        <SummaryCard label="Drawdown %" value={summary.maxDrawdownPct} tone="drawdown" />
-        <SummaryCard label="Profit factor" value={summary.profitFactor} tone={summary.profitFactorTone} />
-        <SummaryCard label="Trades" value={String(summary.totalTrades)} />
+        <SummaryCard label={t('visualization.profitPct')} value={summary.netProfitPct} tone={summary.profitTone} />
+        <SummaryCard label={t('visualization.score')} value={summary.score} tone={summary.scoreTone} />
+        <SummaryCard label={t('visualization.annualizedProfit')} value={summary.annualizedProfitPct} tone={summary.annualizedProfitTone} />
+        <SummaryCard label={t('visualization.drawdownPct')} value={summary.maxDrawdownPct} tone="drawdown" />
+        <SummaryCard label={t('visualization.profitFactor')} value={summary.profitFactor} tone={summary.profitFactorTone} />
+        <SummaryCard label={t('visualization.stdDev')} value={summary.standardDeviationPct} tone={summary.standardDeviationTone} />
+        <SummaryCard label={t('visualization.trades')} value={String(summary.totalTrades)} />
       </div>
 
       <div className="chart-stage backtest-chart-stage">
@@ -168,31 +256,37 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
           <SeasonalAverageChart
             candles={filtered.candles}
             seasonalVisualization={activeSeasonalVisualization}
+            weightedAverageConfig={weightedAverageConfig}
             layoutVersion={layoutVersion}
+            currentYearSeries={showCurrentYearSeries ? currentYearSeries : []}
             manualSelectionArmed={manualSelectionState.armed}
             onManualSelection={(period) => {
               const generatedSegment = buildManualSeasonalSegment(filtered, period)
               setManualSelectionState({ armed: false, period, generatedSegment })
             }}
           />
-        ) : <div className="chart-placeholder">No hay velas para el rango seleccionado.</div>}
+        ) : <div className="chart-placeholder">{t('visualization.noCandles')}</div>}
+        {isDataLoading ? <VisualizationLoadingState label={loadingLabel} /> : null}
       </div>
 
       <div className="backtest-visual-stack">
         <div className="equity-stage">
-          {displayedEquityCurve.length ? <EquityChart data={displayedEquityCurve} layoutVersion={layoutVersion} /> : <div className="chart-placeholder equity-placeholder">No hay curva de capital para mostrar.</div>}
+          {isDataLoading ? (
+            <PanelLoadingState label={loadingLabel} className="equity-placeholder" />
+          ) : displayedEquityCurve.length ? <EquityChart data={displayedEquityCurve} layoutVersion={layoutVersion} /> : <div className="chart-placeholder equity-placeholder">{t('visualization.noEquity')}</div>}
         </div>
 
         <div className="backtest-trade-grid">
-          <TradeReturnsPanel trades={activeSegment.trades} title="Retorno por trade" subtitle="Porcentaje neto de cada operacion del tramo visible" />
+          <TradeReturnsPanel trades={activeSegment.trades} title={t('visualization.tradeReturn')} subtitle={t('visualization.tradeReturnSubtitle')} isLoading={isDataLoading} loadingLabel={loadingLabel} />
 
           <details className="trade-list-panel backtest-trade-list-panel" open>
             <summary className="trade-list-header trade-list-summary">
-              <strong>Ultimas operaciones</strong>
-              <span>{activeSegment.trades.length} trades</span>
+              <strong>{t('visualization.latestTrades')}</strong>
+              <span>{`${activeSegment.trades.length} ${t('visualization.trades')}`}</span>
             </summary>
             <div className="trade-list">
-              {activeSegment.trades.slice(-8).reverse().map((trade, index) => (
+              {isDataLoading ? <PanelLoadingState label={loadingLabel} compact /> : null}
+              {!isDataLoading ? activeSegment.trades.slice(-8).reverse().map((trade, index) => (
                 <article key={`${trade.entry_timestamp}-${trade.exit_timestamp}-${index}`} className="trade-item">
                   <div className="signal-row">
                     <strong>{trade.side}</strong>
@@ -201,8 +295,8 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
                   <p>{trade.reason}</p>
                   <small>{formatDate(trade.entry_timestamp)} {'->'} {formatDate(trade.exit_timestamp)}</small>
                 </article>
-              ))}
-              {!activeSegment.trades.length ? <p className="empty-copy">Sin operaciones en el rango seleccionado.</p> : null}
+              )) : null}
+              {!isDataLoading && !activeSegment.trades.length ? <p className="empty-copy">{t('visualization.noTrades')}</p> : null}
             </div>
           </details>
         </div>
@@ -211,7 +305,7 @@ export default function BacktestVisualization({ segments, defaultSegment = 'full
   )
 }
 
-function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, manualSelectionArmed = false, onManualSelection }) {
+function SeasonalAverageChart({ candles, seasonalVisualization, weightedAverageConfig, layoutVersion, currentYearSeries = [], manualSelectionArmed = false, onManualSelection }) {
   const shellRef = useRef(null)
   const containerRef = useRef(null)
   const chartRef = useRef(null)
@@ -225,7 +319,7 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
       return undefined
     }
 
-    const seasonalSeries = buildSeasonalAverageSeries(candles)
+    const seasonalSeries = buildSeasonalAverageSeries(candles, weightedAverageConfig)
     if (!seasonalSeries.length) {
       return undefined
     }
@@ -248,6 +342,9 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
       timeScale: {
         borderColor: 'rgba(168, 181, 255, 0.14)',
         timeVisible: true,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+        rightOffset: 0,
         tickMarkFormatter: formatSeasonalTick,
       },
       crosshair: {
@@ -264,8 +361,20 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
       lineWidth: 2,
     })
 
+    const currentYearLineSeries = currentYearSeries.length
+      ? chart.addLineSeries({
+        color: '#f5bf4f',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      })
+      : null
+
     areaSeries.setData(seasonalSeries)
+    currentYearLineSeries?.setData(currentYearSeries)
     chart.timeScale().fitContent()
+    clampSeasonalVisibleLogicalRange(chart, seasonalSeries.length)
     chartRef.current = chart
 
     // console.debug('[SeasonalChart] init', {
@@ -281,16 +390,22 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
       setOverlayItems(nextOverlayItems)
     }
 
+    const syncVisibleLogicalRange = (logicalRange) => {
+      clampSeasonalVisibleLogicalRange(chart, seasonalSeries.length, logicalRange)
+    }
+
     syncOverlayItems()
     chart.timeScale().subscribeVisibleTimeRangeChange(syncOverlayItems)
+    chart.timeScale().subscribeVisibleLogicalRangeChange(syncVisibleLogicalRange)
 
     return () => {
       chart.timeScale().unsubscribeVisibleTimeRangeChange(syncOverlayItems)
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(syncVisibleLogicalRange)
       setOverlayItems([])
       chartRef.current = null
       chart.remove()
     }
-  }, [candles, seasonalVisualization, layoutVersion, containerSize.height, containerSize.width])
+  }, [candles, seasonalVisualization, weightedAverageConfig, layoutVersion, currentYearSeries, containerSize.height, containerSize.width])
 
   useEffect(() => {
     if (!manualSelectionArmed) {
@@ -301,7 +416,7 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
 
   function resolveSelectionIndex(clientX) {
     const width = containerRef.current?.clientWidth || 0
-    const seasonalSeries = buildSeasonalAverageSeries(candles)
+    const seasonalSeries = buildSeasonalAverageSeries(candles, weightedAverageConfig)
     const chart = chartRef.current
     if (!width || !seasonalSeries.length || !chart) {
       return null
@@ -351,7 +466,7 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
     event.stopPropagation()
     event.currentTarget.releasePointerCapture?.(event.pointerId)
     const endIndex = resolveSelectionIndex(event.clientX)
-    const seasonalSeries = buildSeasonalAverageSeries(candles)
+    const seasonalSeries = buildSeasonalAverageSeries(candles, weightedAverageConfig)
     const safeEndIndex = endIndex ?? selectionDragRef.current
     const startIndex = Math.min(selectionDragRef.current, safeEndIndex)
     const finishIndex = Math.max(selectionDragRef.current, safeEndIndex)
@@ -384,7 +499,7 @@ function SeasonalAverageChart({ candles, seasonalVisualization, layoutVersion, m
       return null
     }
     return { left, width: Math.max(right - left, 4) }
-  }, [selectionPreview, candles])
+  }, [selectionPreview, candles, weightedAverageConfig])
 
   return (
     <div ref={shellRef} className="seasonal-chart-shell">
@@ -600,7 +715,7 @@ function calculateAvailableYears(segment) {
   return Math.max(0, (end.getTime() - start.getTime()) / (365.25 * 24 * 60 * 60 * 1000))
 }
 
-function buildVisualizationSummary(segment, seasonalVisualization = null) {
+function buildVisualizationSummary(segment, seasonalVisualization = null, scoreConfig = null, weightedAverageConfig = null) {
   const equityCurve = segment?.equity_curve || []
   const trades = segment?.trades || []
   const firstEquity = Number(equityCurve[0]?.equity)
@@ -612,22 +727,93 @@ function buildVisualizationSummary(segment, seasonalVisualization = null) {
   const grossLoss = Math.abs(losingTrades.reduce((total, trade) => total + Number(trade.net_pnl || 0), 0))
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : trades.length ? Number.POSITIVE_INFINITY : null
   const maxDrawdownPct = calculateMaxDrawdownPct(equityCurve)
-  const netProfit = hasEquityWindow ? lastEquity - firstEquity : null
-  const averageTradeReturnPct = calculateAverageTradeReturnPct(trades)
-  const annualizedProfitPct = annualizeProfitPct(trades, seasonalVisualization)
+  const averageTradeReturnPct = calculateAverageTradeReturnPct(trades, weightedAverageConfig)
+  const standardDeviationPct = calculateTradeReturnStdDevPct(trades, weightedAverageConfig)
+  const annualizedProfitPct = annualizeProfitPct(trades, seasonalVisualization, weightedAverageConfig)
+  const periodDayCount = resolveSeasonalSpanDays(seasonalVisualization)
+  const score = computeVisualizationScore({
+    annualizedProfitPct,
+    netProfitPct: averageTradeReturnPct,
+    maxDrawdownPct,
+    profitFactor,
+    standardDeviationPct,
+    stdDevScoreEnabled: Boolean(scoreConfig?.stdDevScoreEnabled),
+    totalTrades: trades.length,
+    periodDayCount,
+  })
   return {
     totalTrades: trades.length,
     netProfitPct: formatPercentValue(averageTradeReturnPct),
+    score: formatMetricValue(score, 1),
     annualizedProfitPct: formatPercentValue(annualizedProfitPct),
     maxDrawdownPct: formatPercentValue(maxDrawdownPct),
     profitFactor: formatMetricValue(profitFactor),
+    standardDeviationPct: formatPercentValue(standardDeviationPct),
     profitTone: resolveProfitTone(averageTradeReturnPct),
+    scoreTone: resolveProfitTone(score),
     annualizedProfitTone: resolveProfitTone(annualizedProfitPct),
     profitFactorTone: resolveProfitTone(profitFactor),
+    standardDeviationTone: resolveStdDevTone(standardDeviationPct),
   }
 }
 
-function annualizeProfitPct(trades, seasonalVisualization) {
+function resolveStdDevTone(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) {
+    return 'neutral'
+  }
+  if (numeric <= 10) {
+    return 'profit'
+  }
+  if (numeric <= 20) {
+    return 'neutral'
+  }
+  return 'drawdown'
+}
+
+function computeVisualizationScore(metrics) {
+  const annualizedProfitPct = coerceScoreNumber(metrics?.annualizedProfitPct, Number.NaN)
+  const netProfitPct = coerceScoreNumber(metrics?.netProfitPct, 0)
+  const profitBasis = Number.isFinite(annualizedProfitPct) ? annualizedProfitPct : netProfitPct
+  const maxDrawdownPct = Math.max(coerceScoreNumber(metrics?.maxDrawdownPct, 0), 0)
+  const profitFactor = coerceScoreNumber(metrics?.profitFactor, 0, true)
+  const standardDeviationPct = Math.max(coerceScoreNumber(metrics?.standardDeviationPct, 0), 0)
+  const stdDevScoreEnabled = Boolean(metrics?.stdDevScoreEnabled)
+  const totalTrades = Math.max(coerceScoreNumber(metrics?.totalTrades, 0), 0)
+  const periodDayCount = Math.max(coerceScoreNumber(metrics?.periodDayCount, 0), 0)
+
+  let score = (0.45 * profitBasis) + (0.35 * capVisualizationProfitFactor(profitFactor) * 100) - (0.20 * maxDrawdownPct) + (0.30 * Math.min(totalTrades, 40)) - (0.12 * periodDayCount)
+  if (netProfitPct <= 0) {
+    score -= 15
+  }
+  if (profitFactor < 1) {
+    score -= 10
+  }
+  if (stdDevScoreEnabled) {
+    score -= STD_DEV_SCORE_WEIGHT * standardDeviationPct
+  }
+  if (totalTrades < 8) {
+    score -= (8 - totalTrades) * 1.5
+  }
+  return score
+}
+
+function capVisualizationProfitFactor(value) {
+  if (value === Number.POSITIVE_INFINITY) {
+    return 3
+  }
+  return Number.isFinite(value) ? Math.min(value, 3) : 0
+}
+
+function coerceScoreNumber(value, fallback = 0, allowInfinite = false) {
+  const numeric = Number(value)
+  if (numeric === Number.POSITIVE_INFINITY || numeric === Number.NEGATIVE_INFINITY) {
+    return allowInfinite ? numeric : fallback
+  }
+  return Number.isFinite(numeric) ? numeric : fallback
+}
+
+function annualizeProfitPct(trades, seasonalVisualization, weightedAverageConfig = null) {
   const tradeRows = Array.isArray(trades) ? trades : []
   if (!tradeRows.length) {
     return null
@@ -637,7 +823,7 @@ function annualizeProfitPct(trades, seasonalVisualization) {
     return null
   }
 
-  const averageReturnPct = calculateAverageTradeReturnPct(tradeRows)
+  const averageReturnPct = calculateAverageTradeReturnPct(tradeRows, weightedAverageConfig)
   if (!Number.isFinite(averageReturnPct)) {
     return null
   }
@@ -649,28 +835,82 @@ function annualizeProfitPct(trades, seasonalVisualization) {
   return (Math.pow(1 + periodReturn, 365 / spanDays) - 1) * 100
 }
 
-function calculateAverageTradeReturnPct(trades) {
+function calculateAverageTradeReturnPct(trades, weightedAverageConfig = null) {
+  const weightedReturns = extractTradeReturnRows(trades)
+  if (!weightedReturns.length) {
+    return null
+  }
+
+  const weightedStats = calculateWeightedTradeReturnStats(weightedReturns, weightedAverageConfig)
+  return weightedStats.mean
+}
+
+function calculateTradeReturnStdDevPct(trades, weightedAverageConfig = null) {
+  const weightedReturns = extractTradeReturnRows(trades)
+  if (!weightedReturns.length) {
+    return null
+  }
+
+  const weightedStats = calculateWeightedTradeReturnStats(weightedReturns, weightedAverageConfig)
+  return weightedStats.stdDev
+}
+
+function extractTradeReturnRows(trades) {
   const tradeRows = Array.isArray(trades) ? trades : []
-  const returns = tradeRows
+  return tradeRows
     .map((trade) => {
       const explicitReturn = Number(trade?.return_pct)
+      const year = resolveTradeCalendarYear(trade)
       if (Number.isFinite(explicitReturn)) {
-        return explicitReturn
+        return { value: explicitReturn, year }
       }
       const entryPrice = Number(trade?.entry_price)
       const exitPrice = Number(trade?.exit_price)
       if (!Number.isFinite(entryPrice) || !Number.isFinite(exitPrice) || entryPrice <= 0) {
         return null
       }
-      return ((exitPrice - entryPrice) / entryPrice) * 100
+      return { value: ((exitPrice - entryPrice) / entryPrice) * 100, year }
     })
-    .filter((value) => Number.isFinite(value))
+    .filter((row) => Number.isFinite(Number(row?.value)))
+}
 
-  if (!returns.length) {
-    return null
+function calculateWeightedTradeReturnStats(weightedReturns, weightedAverageConfig = null) {
+  const years = weightedReturns.map((row) => row.year).filter((year) => Number.isInteger(Number(year)))
+  const weightsByYear = buildRecencyWeightMap(years, weightedAverageConfig)
+  let weightedTotal = 0
+  let totalWeight = 0
+
+  weightedReturns.forEach((row) => {
+    const weight = weightsByYear.get(row.year) || 1
+    weightedTotal += Number(row.value) * weight
+    totalWeight += weight
+  })
+
+  if (totalWeight <= 0) {
+    return { mean: null, stdDev: null }
   }
 
-  return returns.reduce((total, value) => total + value, 0) / returns.length
+  const mean = weightedTotal / totalWeight
+  if (weightedReturns.length === 1) {
+    return { mean, stdDev: 0 }
+  }
+
+  let weightedVariance = 0
+  weightedReturns.forEach((row) => {
+    const weight = weightsByYear.get(row.year) || 1
+    weightedVariance += weight * Math.pow(Number(row.value) - mean, 2)
+  })
+
+  return {
+    mean,
+    stdDev: Math.sqrt(Math.max(weightedVariance / totalWeight, 0)),
+  }
+}
+
+function resolveTradeCalendarYear(trade) {
+  const rawTimestamp = trade?.exit_timestamp || trade?.entry_timestamp
+  const date = new Date(rawTimestamp)
+  return Number.isNaN(date.getTime()) ? null : date.getUTCFullYear()
 }
 
 function resolveSeasonalSpanDays(seasonalVisualization) {
@@ -827,14 +1067,14 @@ function formatNumber(value) {
   return Number(value).toFixed(2)
 }
 
-function formatMetricValue(value) {
+function formatMetricValue(value, digits = 2) {
   if (value === undefined || value === null) {
     return '--'
   }
   if (!Number.isFinite(Number(value))) {
     return 'Inf'
   }
-  return Number(value).toFixed(2)
+  return Number(value).toFixed(digits)
 }
 
 function resolveProfitTone(value, positiveOnly = false) {
@@ -860,9 +1100,8 @@ function formatDate(timestamp) {
   })
 }
 
-function buildSeasonalAverageSeries(candles) {
-  const dailyReturns = buildSeasonalDailyReturns(candles)
-  const candlesByYear = new Map()
+function buildSeasonalAverageSeries(candles, weightedAverageConfig = null) {
+  const dailyReturns = buildSeasonalDailyReturns(candles, weightedAverageConfig)
 
   let cumulativeIndex = 100
   return dailyReturns.map(({ month, day, averageReturn }) => {
@@ -874,7 +1113,108 @@ function buildSeasonalAverageSeries(candles) {
   })
 }
 
-function buildSeasonalDailyReturns(candles) {
+function buildCalendarYearSeries(candles, year) {
+  if (!Array.isArray(candles) || !candles.length || !Number.isInteger(Number(year))) {
+    return []
+  }
+
+  const rowsByDay = new Map()
+  candles.forEach((candle) => {
+    const date = new Date(candle.timestamp)
+    const close = Number(candle.close)
+    if (Number.isNaN(date.getTime()) || !Number.isFinite(close) || close <= 0 || date.getUTCFullYear() !== Number(year)) {
+      return
+    }
+
+    const month = date.getUTCMonth() + 1
+    const day = date.getUTCDate()
+    if (month === 2 && day === 29) {
+      return
+    }
+
+    const key = `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+    const current = rowsByDay.get(key)
+    if (!current || current.timestamp <= date.getTime()) {
+      rowsByDay.set(key, {
+        month,
+        day,
+        close,
+        timestamp: date.getTime(),
+      })
+    }
+  })
+
+  const orderedRows = Array.from(rowsByDay.values()).sort((left, right) => left.timestamp - right.timestamp)
+  const baseClose = Number(orderedRows[0]?.close)
+  if (!orderedRows.length || !Number.isFinite(baseClose) || baseClose <= 0) {
+    return []
+  }
+
+  return orderedRows.map((row) => ({
+    time: { year: 2024, month: row.month, day: row.day },
+    value: (row.close / baseClose) * 100,
+  }))
+}
+
+function buildSeriesCorrelation(leftSeries, rightSeries) {
+  const leftPoints = Array.isArray(leftSeries) ? leftSeries : []
+  const rightPoints = Array.isArray(rightSeries) ? rightSeries : []
+  if (!leftPoints.length || !rightPoints.length) {
+    return null
+  }
+
+  const rightByDay = new Map(
+    rightPoints
+      .filter((point) => Number.isFinite(Number(point?.value)) && Number.isInteger(Number(point?.time?.month)) && Number.isInteger(Number(point?.time?.day)))
+      .map((point) => [`${String(point.time.month).padStart(2, '0')}-${String(point.time.day).padStart(2, '0')}`, Number(point.value)]),
+  )
+
+  const pairs = leftPoints.reduce((accumulator, point) => {
+    const key = `${String(point?.time?.month).padStart(2, '0')}-${String(point?.time?.day).padStart(2, '0')}`
+    const leftValue = Number(point?.value)
+    const rightValue = rightByDay.get(key)
+    if (!Number.isFinite(leftValue) || !Number.isFinite(rightValue)) {
+      return accumulator
+    }
+    accumulator.push([leftValue, rightValue])
+    return accumulator
+  }, [])
+
+  if (pairs.length < 2) {
+    return null
+  }
+
+  const leftMean = pairs.reduce((total, [value]) => total + value, 0) / pairs.length
+  const rightMean = pairs.reduce((total, [, value]) => total + value, 0) / pairs.length
+
+  let numerator = 0
+  let leftVariance = 0
+  let rightVariance = 0
+
+  pairs.forEach(([leftValue, rightValue]) => {
+    const leftDelta = leftValue - leftMean
+    const rightDelta = rightValue - rightMean
+    numerator += leftDelta * rightDelta
+    leftVariance += leftDelta * leftDelta
+    rightVariance += rightDelta * rightDelta
+  })
+
+  const denominator = Math.sqrt(leftVariance * rightVariance)
+  if (!Number.isFinite(denominator) || denominator === 0) {
+    return null
+  }
+
+  return numerator / denominator
+}
+
+function formatCorrelationValue(value) {
+  if (!Number.isFinite(Number(value))) {
+    return '--'
+  }
+  return Number(value).toFixed(3)
+}
+
+function buildSeasonalDailyReturns(candles, weightedAverageConfig = null) {
   const candlesByYear = new Map()
 
   candles.forEach((candle) => {
@@ -904,8 +1244,10 @@ function buildSeasonalDailyReturns(candles) {
   })
 
   const averageReturnsByDay = new Map()
+  const resolvedWeighting = resolveWeightedAverageConfig(weightedAverageConfig)
+  const weightsByYear = buildRecencyWeightMap(Array.from(candlesByYear.keys()), resolvedWeighting)
 
-  candlesByYear.forEach((rows) => {
+  candlesByYear.forEach((rows, year) => {
     const orderedRows = rows.sort((left, right) => left.timestamp - right.timestamp)
     for (let index = 1; index < orderedRows.length; index += 1) {
       const previous = orderedRows[index - 1]
@@ -920,9 +1262,10 @@ function buildSeasonalDailyReturns(candles) {
       }
 
       const key = `${String(current.month).padStart(2, '0')}-${String(current.day).padStart(2, '0')}`
-      const bucket = averageReturnsByDay.get(key) || { month: current.month, day: current.day, total: 0, count: 0 }
-      bucket.total += dailyReturn
-      bucket.count += 1
+      const bucket = averageReturnsByDay.get(key) || { month: current.month, day: current.day, total: 0, weight: 0 }
+      const yearWeight = weightsByYear.get(year) || 1
+      bucket.total += dailyReturn * yearWeight
+      bucket.weight += yearWeight
       averageReturnsByDay.set(key, bucket)
     }
   })
@@ -930,13 +1273,63 @@ function buildSeasonalDailyReturns(candles) {
   return buildCalendarDays().map(({ month, day }) => {
     const key = `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
     const bucket = averageReturnsByDay.get(key)
-    const averageReturn = bucket && bucket.count > 0 ? bucket.total / bucket.count : 0
+    const averageReturn = bucket && bucket.weight > 0 ? bucket.total / bucket.weight : 0
     return {
       month,
       day,
       averageReturn,
     }
   })
+}
+
+function resolveWeightedAverageConfig(config) {
+  const intensityValue = Number(config?.intensity)
+  return {
+    enabled: Boolean(config?.enabled),
+    intensity: Number.isFinite(intensityValue) ? Math.max(0, Math.min(100, intensityValue)) : DEFAULT_WEIGHTED_AVERAGE_INTENSITY,
+  }
+}
+
+function sanitizeWeightedAverageIntensity(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_WEIGHTED_AVERAGE_INTENSITY
+  }
+  return Math.max(0, Math.min(100, Math.round(numeric)))
+}
+
+function buildRecencyWeightMap(years, weightedAverageConfig) {
+  const orderedYears = [...years].filter((year) => Number.isInteger(Number(year))).sort((left, right) => left - right)
+  if (!orderedYears.length) {
+    return new Map()
+  }
+
+  const resolved = resolveWeightedAverageConfig(weightedAverageConfig)
+  if (!resolved.enabled || resolved.intensity <= 0 || orderedYears.length === 1) {
+    return new Map(orderedYears.map((year) => [year, 1]))
+  }
+
+  const recentYears = orderedYears.slice(-Math.min(5, orderedYears.length))
+  const olderYears = orderedYears.slice(0, Math.max(0, orderedYears.length - recentYears.length))
+  const alpha = resolved.intensity / 100
+  const uniformShare = 1 / orderedYears.length
+  const recentPattern = recentYears.map((_, index) => Math.pow(2, index))
+  const recentPatternTotal = recentPattern.reduce((sum, value) => sum + value, 0)
+  const aggressiveRecentShare = olderYears.length ? 0.9 : 1
+  const aggressiveOlderShare = Math.max(0, 1 - aggressiveRecentShare)
+  const aggressiveShareByYear = new Map()
+
+  olderYears.forEach((year) => {
+    aggressiveShareByYear.set(year, aggressiveOlderShare / Math.max(olderYears.length, 1))
+  })
+  recentYears.forEach((year, index) => {
+    aggressiveShareByYear.set(year, (recentPattern[index] / recentPatternTotal) * aggressiveRecentShare)
+  })
+
+  return new Map(orderedYears.map((year) => {
+    const blendedShare = ((1 - alpha) * uniformShare) + (alpha * (aggressiveShareByYear.get(year) || 0))
+    return [year, blendedShare * orderedYears.length]
+  }))
 }
 
 function findBestSeasonalPeriod(segment) {
@@ -1101,6 +1494,57 @@ function buildCalendarDays() {
     }
   }
   return days
+}
+
+function clampSeasonalVisibleLogicalRange(chart, totalPoints, logicalRange = null) {
+  if (!chart || !Number.isFinite(totalPoints) || totalPoints <= 0) {
+    return
+  }
+
+  const timeScale = chart.timeScale()
+  const currentRange = logicalRange || timeScale.getVisibleLogicalRange()
+  if (!currentRange || !Number.isFinite(currentRange.from) || !Number.isFinite(currentRange.to)) {
+    return
+  }
+
+  const minIndex = 0
+  const maxIndex = totalPoints - 1
+  const span = currentRange.to - currentRange.from
+  if (!Number.isFinite(span) || span <= 0) {
+    return
+  }
+
+  if (span >= maxIndex - minIndex) {
+    if (currentRange.from !== minIndex || currentRange.to !== maxIndex) {
+      timeScale.setVisibleLogicalRange({ from: minIndex, to: maxIndex })
+    }
+    return
+  }
+
+  let nextFrom = currentRange.from
+  let nextTo = currentRange.to
+
+  if (currentRange.from < minIndex) {
+    nextFrom = minIndex
+    nextTo = minIndex + span
+  }
+
+  if (nextTo > maxIndex) {
+    nextTo = maxIndex
+    nextFrom = maxIndex - span
+  }
+
+  if (nextFrom < minIndex) {
+    nextFrom = minIndex
+  }
+
+  if (nextTo > maxIndex) {
+    nextTo = maxIndex
+  }
+
+  if (Math.abs(nextFrom - currentRange.from) > 0.001 || Math.abs(nextTo - currentRange.to) > 0.001) {
+    timeScale.setVisibleLogicalRange({ from: nextFrom, to: nextTo })
+  }
 }
 
 function formatSeasonalTick(time) {
@@ -1480,4 +1924,24 @@ function dedupeEquityPoints(points) {
     deduped.push(point)
   })
   return deduped
+}
+
+function VisualizationLoadingState({ label }) {
+  return (
+    <div className="visualization-loading-overlay" role="status" aria-live="polite">
+      <div className="visualization-loading-card">
+        <span className="loading-wheel-spinner best-pair-spinner" aria-hidden="true" />
+        <span>{label}</span>
+      </div>
+    </div>
+  )
+}
+
+function PanelLoadingState({ label, className = '', compact = false }) {
+  return (
+    <div className={`panel-loading-state ${compact ? 'is-compact' : ''} ${className}`.trim()} role="status" aria-live="polite">
+      <span className="loading-wheel-spinner best-pair-spinner" aria-hidden="true" />
+      <span>{label}</span>
+    </div>
+  )
 }

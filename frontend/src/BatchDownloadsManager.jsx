@@ -8,6 +8,8 @@ import {
   fetchBinanceBatchStatus,
   fetchYahooBatchCatalog,
   fetchYahooBatchStatus,
+  runBatchAutomation,
+  updateBatchAutomationConfig,
   updateBatchMetadata,
 } from './api'
 
@@ -37,7 +39,6 @@ const DEFAULT_BINANCE_CATALOG = {
 }
 
 const BATCH_PAGE_SIZE = 15
-
 export default function BatchDownloadsManager({ pushToast }) {
   const [batchView, setBatchView] = useState('list')
   const [source, setSource] = useState('yahoo')
@@ -52,6 +53,7 @@ export default function BatchDownloadsManager({ pushToast }) {
   const [totalPages, setTotalPages] = useState(1)
   const [totalItems, setTotalItems] = useState(0)
   const [savingBatchPath, setSavingBatchPath] = useState('')
+  const [savingAutomationPath, setSavingAutomationPath] = useState('')
   const [creatingTag, setCreatingTag] = useState(false)
   const [newTagName, setNewTagName] = useState('')
   const [yahooCatalog, setYahooCatalog] = useState(DEFAULT_YAHOO_CATALOG)
@@ -68,6 +70,7 @@ export default function BatchDownloadsManager({ pushToast }) {
   const [loadingCatalog, setLoadingCatalog] = useState(true)
   const [checking, setChecking] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const [runningAutomation, setRunningAutomation] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -292,6 +295,18 @@ export default function BatchDownloadsManager({ pushToast }) {
   const marketFilterOptions = [{ id: 'all', label: 'Todos' }, ...batchFilterOptions.markets.map((item) => ({ id: item, label: item }))]
   const intervalFilterOptions = [{ id: 'all', label: 'Todos' }, ...batchFilterOptions.intervals.map((item) => ({ id: item, label: String(item).toUpperCase() }))]
   const tagFilterOptions = [{ id: 'all', label: 'Todos' }, ...batchTags.map((item) => ({ id: item, label: item }))]
+  const selectedSourceLabel = source === 'yahoo' ? 'Yahoo Finance' : 'Binance'
+  const activeWarning = activeCatalog.warning || 'Sin advertencias activas.'
+  const activeInventoryLabel = `${formatCount(totalItems)} batches indexados`
+
+  function handleTagFilterSelect(nextTag, options = {}) {
+    const { switchToList = false } = options
+    setTagFilter((current) => (current === nextTag ? 'all' : nextTag))
+    setCurrentPage(1)
+    if (switchToList) {
+      setBatchView('list')
+    }
+  }
 
   function rememberCustomYahooSymbol(nextSymbol) {
     const normalizedSymbol = normalizeAssetSymbol(nextSymbol)
@@ -350,176 +365,273 @@ export default function BatchDownloadsManager({ pushToast }) {
     }
   }
 
-  return (
-    <section className="panel batch-panel">
-      <div className="panel-header compact">
-        <div>
-          <p className="section-kicker">Batches</p>
-          <h2>{batchView === 'list' ? 'Batches disponibles' : batchView === 'tags' ? 'Tags de batches' : 'Descarga de historicos'}</h2>
-        </div>
-        <div className="panel-header-actions">
-          <div className="view-switch" role="tablist" aria-label="Vista de batches">
-            <button className={`view-switch-button ${batchView === 'list' ? 'active' : ''}`} type="button" onClick={() => setBatchView('list')}>
-              Disponibles
-            </button>
-            <button className={`view-switch-button ${batchView === 'tags' ? 'active' : ''}`} type="button" onClick={() => setBatchView('tags')}>
-              Tags
-            </button>
-            <button className={`view-switch-button ${batchView === 'new' ? 'active' : ''}`} type="button" onClick={() => setBatchView('new')}>
-              Agregar
-            </button>
-          </div>
-          {batchView === 'new' ? (
-          <div className="view-switch" role="tablist" aria-label="Fuente de batches">
-            {SOURCE_OPTIONS.map((item) => (
-              <button
-                key={item.id}
-                className={`view-switch-button ${source === item.id ? 'active' : ''}`}
-                type="button"
-                onClick={() => void handleSourceChange(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          ) : null}
-          {batchView === 'new' ? <span className="badge info">{source === 'yahoo' ? 'Yahoo Finance' : 'Binance'}</span> : null}
-          {batchView === 'list' ? (
-            <button className="primary-button" type="button" onClick={() => setBatchView('new')}>
-              Agregar batch
-            </button>
-          ) : null}
-          {loadingCatalog || loadingBatchIndex ? <span className="badge neutral">Cargando</span> : null}
-          <button className="icon-button" type="button" onClick={loadCatalogs} aria-label="Actualizar batches">
-            <RefreshGlyph />
-          </button>
-        </div>
-      </div>
+  async function handleAutomationSave(path, nextConfig) {
+    setSavingAutomationPath(path)
+    try {
+      const updated = await updateBatchAutomationConfig({
+        path,
+        enabled: Boolean(nextConfig?.enabled),
+        start_month: nextConfig?.start_month || '',
+      })
+      setAvailableBatches((current) => current.map((item) => (item.path === path ? updated : item)))
+      pushToast('Automatizacion del batch actualizada.', 'success')
+    } catch (saveError) {
+      pushToast(`No se pudo actualizar la automatizacion: ${saveError.message}`, 'error')
+    } finally {
+      setSavingAutomationPath('')
+    }
+  }
 
-      {batchView === 'list' ? (
-        <section className="strategy-report-panel batch-library-panel">
-          <div className="panel-header compact">
-            <div>
-              <p className="section-kicker">Inventario</p>
-              <h2>CSV disponibles en workspace</h2>
+  async function handleRunAutomation() {
+    setRunningAutomation(true)
+    try {
+      const summary = await runBatchAutomation()
+      await refreshBatchIndex()
+      pushToast(`Corrida diaria finalizada: ${summary.success_count || 0} ok, ${summary.error_count || 0} con error.`, 'success')
+    } catch (runError) {
+      pushToast(`No se pudo ejecutar la corrida diaria: ${runError.message}`, 'error')
+    } finally {
+      setRunningAutomation(false)
+    }
+  }
+
+  return (
+    <section className="mono-grid-page mono-grid-page-batches">
+      <section className="panel batch-panel mono-grid-batch-shell">
+        <div className="panel-header compact batch-workspace-head">
+          <div>
+            <h2>Batches</h2>
+          </div>
+          <div className="panel-header-actions">
+            <span className="badge neutral">{activeInventoryLabel}</span>
+            <span className={`badge ${source === 'yahoo' ? 'danger' : 'info'}`}>{selectedSourceLabel}</span>
+            <div className="view-switch" role="tablist" aria-label="Vista de batches">
+              <button className={`view-switch-button ${batchView === 'list' ? 'active' : ''}`} type="button" onClick={() => setBatchView('list')}>
+                Disponibles
+              </button>
+              <button className={`view-switch-button ${batchView === 'tags' ? 'active' : ''}`} type="button" onClick={() => setBatchView('tags')}>
+                Tags
+              </button>
+              <button className={`view-switch-button ${batchView === 'new' ? 'active' : ''}`} type="button" onClick={() => setBatchView('new')}>
+                Agregar
+              </button>
             </div>
-            <div className="panel-header-actions">
-              <span className="badge neutral">{formatCount(totalItems)} batches</span>
-              <button className="ghost-button" type="button" onClick={() => setBatchView('new')}>
+            {batchView === 'new' ? (
+            <div className="view-switch" role="tablist" aria-label="Fuente de batches">
+              {SOURCE_OPTIONS.map((item) => (
+                <button
+                  key={item.id}
+                  className={`view-switch-button ${source === item.id ? 'active' : ''}`}
+                  type="button"
+                  onClick={() => void handleSourceChange(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            ) : null}
+            {batchView === 'new' ? <span className="badge info">{selectedSourceLabel}</span> : null}
+            {batchView === 'list' ? (
+              <button className="primary-button" type="button" onClick={() => setBatchView('new')}>
                 Agregar batch
               </button>
-            </div>
-          </div>
-
-          <div className="batch-library-filters">
-            <label className="chart-control compact-control">
-              <span>Origen</span>
-              <select value={sourceFilter} onChange={(event) => {
-                setSourceFilter(event.target.value)
-                setCurrentPage(1)
-              }}>
-                {sourceFilterOptions.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="chart-control compact-control">
-              <span>Mercado</span>
-              <select value={marketFilter} onChange={(event) => {
-                setMarketFilter(event.target.value)
-                setCurrentPage(1)
-              }}>
-                {marketFilterOptions.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="chart-control compact-control">
-              <span>Intervalo</span>
-              <select value={intervalFilter} onChange={(event) => {
-                setIntervalFilter(event.target.value)
-                setCurrentPage(1)
-              }}>
-                {intervalFilterOptions.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="chart-control compact-control">
-              <span>Tags</span>
-              <select value={tagFilter} onChange={(event) => {
-                setTagFilter(event.target.value)
-                setCurrentPage(1)
-              }}>
-                {tagFilterOptions.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          {availableBatches.length ? <AvailableBatchesTable rows={availableBatches} availableTags={batchTags} savingBatchPath={savingBatchPath} onSaveTags={handleBatchTagsSave} /> : <p className="empty-copy">No hay batches para los filtros elegidos. Ajusta origen, mercado, intervalo o tags, o usa Agregar batch.</p>}
-
-          <div className="batch-pagination">
-            <button className="ghost-button compact-button" type="button" onClick={() => setCurrentPage((current) => Math.max(1, current - 1))} disabled={currentPage <= 1 || loadingBatchIndex}>
-              Anterior
+            ) : null}
+            {loadingCatalog || loadingBatchIndex ? <span className="badge neutral">Cargando</span> : null}
+            {runningAutomation ? <span className="badge info">Ejecutando</span> : null}
+            <button className="icon-button" type="button" onClick={() => void handleRunAutomation()} aria-label="Ejecutar corrida diaria" disabled={runningAutomation}>
+              <RefreshGlyph />
             </button>
-            <span>Página {currentPage} de {totalPages}</span>
-            <button className="ghost-button compact-button" type="button" onClick={() => setCurrentPage((current) => Math.min(totalPages, current + 1))} disabled={currentPage >= totalPages || loadingBatchIndex}>
-              Siguiente
-            </button>
+          </div>
+        </div>
+
+        {batchView === 'list' ? (
+          <section className="mono-grid-layout mono-grid-batches-list-layout">
+            <section className="strategy-report-panel batch-library-panel mono-grid-core">
+              <div className="batch-filters-toolbar">
+                <div className="batch-filters-row">
+                  <label className="chart-control compact-control">
+                    <span>Origen</span>
+                    <select value={sourceFilter} onChange={(event) => {
+                      setSourceFilter(event.target.value)
+                      setCurrentPage(1)
+                    }}>
+                      {sourceFilterOptions.map((item) => (
+                        <option key={item.id} value={item.id}>{item.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="chart-control compact-control">
+                    <span>Mercado</span>
+                    <select value={marketFilter} onChange={(event) => {
+                      setMarketFilter(event.target.value)
+                      setCurrentPage(1)
+                    }}>
+                      {marketFilterOptions.map((item) => (
+                        <option key={item.id} value={item.id}>{item.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="chart-control compact-control">
+                    <span>Intervalo</span>
+                    <select value={intervalFilter} onChange={(event) => {
+                      setIntervalFilter(event.target.value)
+                      setCurrentPage(1)
+                    }}>
+                      {intervalFilterOptions.map((item) => (
+                        <option key={item.id} value={item.id}>{item.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="chart-control compact-control">
+                    <span>Tags</span>
+                    <select value={tagFilter} onChange={(event) => {
+                      setTagFilter(event.target.value)
+                      setCurrentPage(1)
+                    }}>
+                      {tagFilterOptions.map((item) => (
+                        <option key={item.id} value={item.id}>{item.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="batch-filters-meta">
+                  <span className="badge neutral">Página {currentPage} / {totalPages}</span>
+                  <span className="badge neutral">{activeCatalog.warning ? 'Warning activa' : 'Sin warning'}</span>
+                  <div className="batch-pagination mono-grid-pagination">
+                    <button className="ghost-button compact-button" type="button" onClick={() => setCurrentPage((current) => Math.max(1, current - 1))} disabled={currentPage <= 1 || loadingBatchIndex}>
+                      Anterior
+                    </button>
+                    <button className="ghost-button compact-button" type="button" onClick={() => setCurrentPage((current) => Math.min(totalPages, current + 1))} disabled={currentPage >= totalPages || loadingBatchIndex}>
+                      Siguiente
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {availableBatches.length ? (
+                <AvailableBatchesTable
+                  rows={availableBatches}
+                  availableTags={batchTags}
+                  savingBatchPath={savingBatchPath}
+                  savingAutomationPath={savingAutomationPath}
+                  onSaveTags={handleBatchTagsSave}
+                  onSaveAutomation={handleAutomationSave}
+                />
+              ) : <p className="empty-copy">No hay batches para los filtros elegidos. Ajusta origen, mercado, intervalo o tags, o usa Agregar batch.</p>}
+            </section>
+          </section>
+        ) : batchView === 'tags' ? (
+          <section className="mono-grid-layout mono-grid-batches-tags-layout">
+            <aside className="panel mono-grid-rail batch-tags-rail">
+              <div className="mono-grid-panel-head">
+                <div>
+                  <p className="section-kicker">Register</p>
+                  <h2>Nuevo tag</h2>
+                </div>
+              </div>
+
+              <div className="batch-tag-create-row mono-grid-tag-create-row">
+                <label className="chart-control select-control">
+                  <span>Nuevo tag</span>
+                  <input value={newTagName} onChange={(event) => setNewTagName(event.target.value)} placeholder="industria, europa, industrial" />
+                </label>
+                <button className="primary-button" type="button" onClick={() => void handleCreateTag()} disabled={creatingTag || !newTagName.trim()}>
+                  {creatingTag ? 'Creando...' : 'Crear tag'}
+                </button>
+              </div>
+
+              <div className="mono-grid-note-block">
+                <strong>Uso</strong>
+                <p>Crea tags aquí y asígnalos luego desde la vista de inventario para filtrar el workspace por contexto operativo.</p>
+              </div>
+            </aside>
+
+            <section className="strategy-report-panel batch-tags-panel mono-grid-core">
+              <div className="panel-header compact">
+                <div>
+                  <p className="section-kicker">Registry</p>
+                  <h2>Tags disponibles</h2>
+                </div>
+                <div className="panel-header-actions">
+                  <span className="badge neutral">{formatCount(batchTags.length)} tags</span>
+                </div>
+              </div>
+
+              <div className="batch-tag-registry mono-grid-batch-tag-registry">
+                {batchTags.length ? batchTags.map((tag) => (
+                  <TagFilterChip
+                    key={tag}
+                    tag={tag}
+                    active={tagFilter === tag}
+                    onClick={() => handleTagFilterSelect(tag, { switchToList: true })}
+                  />
+                )) : <p className="empty-copy">Todavía no hay tags. Crea el primero desde la columna izquierda.</p>}
+              </div>
+            </section>
+
+            <aside className="panel mono-grid-side batch-side-panel">
+              <div className="mono-grid-panel-head">
+                <div>
+                  <p className="section-kicker">Summary</p>
+                  <h2>Lectura rápida</h2>
+                </div>
+              </div>
+              <div className="mono-grid-side-list">
+                <div>
+                  <span>Total tags</span>
+                  <strong>{batchTags.length}</strong>
+                </div>
+                <div>
+                  <span>Items indexados</span>
+                  <strong>{formatCount(totalItems)}</strong>
+                </div>
+              </div>
+            </aside>
+          </section>
+        ) : (
+          <section className="mono-grid-layout mono-grid-batches-new-layout">
+      <aside className="panel mono-grid-rail batch-control-rail">
+        <div className="mono-grid-panel-head">
+          <div>
+            <p className="section-kicker">Advisory</p>
+            <h2>Fuente activa</h2>
+          </div>
+        </div>
+
+        <section className="strategy-report-panel batch-alert-panel mono-grid-alert-panel">
+          <div className="batch-alert-copy">
+            <span className={`badge ${source === 'yahoo' ? 'danger' : 'info'}`}>{source === 'yahoo' ? 'Limite Yahoo' : 'Fuente Binance'}</span>
+            <p>{activeCatalog.warning || 'Sin advertencias.'}</p>
+          </div>
+          <div className="batch-alert-metrics">
+            {source === 'yahoo' ? (
+              <>
+                <span className="badge info">Limite fuerte: {yahooCatalog.intraday_limit_days} dias</span>
+                <span className="badge neutral">Ventana segura usada: {yahooCatalog.recommended_intraday_days} dias</span>
+              </>
+            ) : (
+              <>
+                <span className="badge info">Mercados: {binanceCatalog.markets.length || 0}</span>
+                <span className="badge neutral">Intervalos: {binanceCatalog.intervals.length || 0}</span>
+              </>
+            )}
           </div>
         </section>
-      ) : batchView === 'tags' ? (
-        <section className="strategy-report-panel batch-tags-panel">
-          <div className="panel-header compact">
-            <div>
-              <p className="section-kicker">Registro</p>
-              <h2>Tags disponibles</h2>
-            </div>
-            <div className="panel-header-actions">
-              <span className="badge neutral">{formatCount(batchTags.length)} tags</span>
-            </div>
-          </div>
 
-          <div className="batch-tag-create-row">
-            <label className="chart-control select-control">
-              <span>Nuevo tag</span>
-              <input value={newTagName} onChange={(event) => setNewTagName(event.target.value)} placeholder="industria, europa, industrial" />
-            </label>
-            <button className="primary-button" type="button" onClick={() => void handleCreateTag()} disabled={creatingTag || !newTagName.trim()}>
-              {creatingTag ? 'Creando...' : 'Crear tag'}
-            </button>
+        <div className="mono-grid-side-list">
+          <div>
+            <span>Símbolos sugeridos</span>
+            <strong>{activeSymbolOptions.length}</strong>
           </div>
-
-          <div className="batch-tag-registry">
-            {batchTags.length ? batchTags.map((tag) => <span key={tag} className="badge neutral">{tag}</span>) : <p className="empty-copy">Todavia no hay tags. Crealos aqui y luego asignalos desde Disponibles.</p>}
+          <div>
+            <span>Fuente</span>
+            <strong>{selectedSourceLabel}</strong>
           </div>
-        </section>
-      ) : (
-        <>
-
-      <section className="strategy-report-panel batch-alert-panel">
-        <div className="batch-alert-copy">
-          <span className={`badge ${source === 'yahoo' ? 'danger' : 'info'}`}>{source === 'yahoo' ? 'Limite Yahoo' : 'Fuente Binance'}</span>
-          <p>{activeCatalog.warning || 'Sin advertencias.'}</p>
         </div>
-        <div className="batch-alert-metrics">
-          {source === 'yahoo' ? (
-            <>
-              <span className="badge info">Limite fuerte: {yahooCatalog.intraday_limit_days} dias</span>
-              <span className="badge neutral">Ventana segura usada: {yahooCatalog.recommended_intraday_days} dias</span>
-            </>
-          ) : (
-            <>
-              <span className="badge info">Mercados: {binanceCatalog.markets.length || 0}</span>
-              <span className="badge neutral">Intervalos: {binanceCatalog.intervals.length || 0}</span>
-            </>
-          )}
-        </div>
-      </section>
+      </aside>
 
-      <section className="strategy-report-panel batch-control-panel">
+      <section className="strategy-report-panel batch-control-panel mono-grid-core">
         <div className="panel-header compact">
           <div>
             <p className="section-kicker">Consulta</p>
@@ -609,7 +721,7 @@ export default function BatchDownloadsManager({ pushToast }) {
         {error ? <p className="runtime-error is-visible">{error}</p> : null}
       </section>
 
-      <section className="strategy-report-panel batch-status-panel">
+      <aside className="strategy-report-panel batch-status-panel mono-grid-side">
         <div className="panel-header compact">
           <div>
             <p className="section-kicker">Resultado</p>
@@ -657,14 +769,15 @@ export default function BatchDownloadsManager({ pushToast }) {
         ) : (
           <p className="empty-copy">Selecciona una fuente, un activo y una temporalidad para verificar si el CSV ya fue descargado.</p>
         )}
-      </section>
-        </>
+      </aside>
+          </section>
       )}
+      </section>
     </section>
   )
 }
 
-function AvailableBatchesTable({ rows, availableTags, savingBatchPath, onSaveTags }) {
+function AvailableBatchesTable({ rows, availableTags, savingBatchPath, savingAutomationPath, onSaveTags, onSaveAutomation }) {
   return (
     <div className="algorithm-table-wrap">
       <table className="algorithm-table batch-library-table">
@@ -679,6 +792,8 @@ function AvailableBatchesTable({ rows, availableTags, savingBatchPath, onSaveTag
             <th>Hasta</th>
             <th>Actualizado</th>
             <th>Tags</th>
+            <th>Auto diario</th>
+            <th>Ultima corrida</th>
             <th>Archivo</th>
           </tr>
         </thead>
@@ -706,6 +821,16 @@ function AvailableBatchesTable({ rows, availableTags, savingBatchPath, onSaveTag
                   saving={savingBatchPath === row.path}
                   onSave={onSaveTags}
                 />
+              </td>
+              <td>
+                <BatchAutomationEditor row={row} saving={savingAutomationPath === row.path} onSave={onSaveAutomation} />
+              </td>
+              <td>
+                <div className="batch-automation-cell">
+                  <span className={`badge ${resolveBatchRunTone(row)}`}>{resolveBatchRunLabel(row)}</span>
+                  <span className="batch-table-path">{formatDateTime(row.automation_last_run_at)}</span>
+                  {row.automation_last_error ? <span className="batch-automation-error">{row.automation_last_error}</span> : null}
+                </div>
               </td>
               <td><span className="batch-table-path">{row.path || '--'}</span></td>
             </tr>
@@ -767,6 +892,39 @@ function BatchTagsEditor({ path, tags, availableTags, saving, onSave }) {
         </select>
       </div>
     </div>
+  )
+}
+
+function BatchAutomationEditor({ row, saving, onSave }) {
+  const initialConfig = row.automation_config && typeof row.automation_config === 'object'
+    ? row.automation_config
+    : { enabled: false, start_month: '' }
+
+  return (
+    <label className={`batch-automation-toggle compact ${saving ? 'is-saving' : ''}`}>
+      <input
+        type="checkbox"
+        checked={Boolean(initialConfig.enabled)}
+        onChange={(event) => onSave(row.path, { enabled: event.target.checked, start_month: initialConfig.start_month || '' })}
+        disabled={saving}
+        aria-label={`Automatizacion diaria para ${row.symbol}`}
+      />
+      <span className="batch-automation-toggle-ui" aria-hidden="true" />
+    </label>
+  )
+}
+
+function TagFilterChip({ tag, active, onClick }) {
+  return (
+    <button
+      className={`badge ${active ? 'info' : 'neutral'} batch-tag-filter-chip${active ? ' is-active' : ''}`}
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      title={active ? `Quitar filtro ${tag}` : `Filtrar por ${tag}`}
+    >
+      {tag}
+    </button>
   )
 }
 
@@ -848,6 +1006,32 @@ function resolveStatusLabel(status, source) {
     return status.covers_requested_range ? 'Cobertura completa' : 'Cobertura incompleta'
   }
   return 'Disponible'
+}
+
+function resolveBatchRunTone(row) {
+  if (!row.automation_enabled) {
+    return 'neutral'
+  }
+  if (row.automation_last_status === 'error') {
+    return 'danger'
+  }
+  if (row.automation_last_status === 'success') {
+    return 'success'
+  }
+  return 'info'
+}
+
+function resolveBatchRunLabel(row) {
+  if (!row.automation_enabled) {
+    return 'Desactivado'
+  }
+  if (row.automation_last_status === 'error') {
+    return 'Error'
+  }
+  if (row.automation_last_status === 'success') {
+    return 'OK'
+  }
+  return 'Pendiente'
 }
 
 function formatCount(value) {

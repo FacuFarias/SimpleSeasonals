@@ -1,4 +1,4 @@
-export default function TradeReturnsPanel({ trades = [], title = 'Retorno por trade', subtitle = 'Porcentaje neto por operacion' }) {
+export default function TradeReturnsPanel({ trades = [], title = 'Retorno por trade', subtitle = 'Porcentaje neto por operacion', isLoading = false, loadingLabel = '' }) {
   const rows = Array.isArray(trades)
     ? trades
         .map((trade, index) => buildTradeReturnRow(trade, index))
@@ -16,7 +16,12 @@ export default function TradeReturnsPanel({ trades = [], title = 'Retorno por tr
       </div>
       <p className="metrics-caption trade-returns-subtitle">{subtitle}</p>
 
-      {rows.length ? (
+      {isLoading ? (
+        <div className="panel-loading-state trade-returns-loading" role="status" aria-live="polite">
+          <span className="loading-wheel-spinner best-pair-spinner" aria-hidden="true" />
+          <span>{loadingLabel}</span>
+        </div>
+      ) : rows.length ? (
         <div className="trade-returns-chart" role="img" aria-label="Grafico de retorno porcentual por trade">
           <div className="trade-returns-baseline" aria-hidden="true" />
           <div className="trade-returns-bars">

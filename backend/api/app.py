@@ -3,17 +3,18 @@
 import atexit
 import csv
 from datetime import datetime
+from functools import lru_cache
 import json
 import logging
 import os
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, session
 from flask_cors import CORS
 
+from backend import batches as batch_service
 from backend.algorithms.backtesting import BBRsiAtrVolatilityAdaptiveParams, load_ohlcv_csv, run_adaptive_backtest
-from backend.backtesting_service import BacktestJobRunner, MAX_BACKTEST_COMBINATIONS, find_best_exact_seasonal_pair, list_backtest_algorithms
-from backend.backtesting_service import BestPairSearchRunner, BacktestJobRunner, MAX_BACKTEST_COMBINATIONS, list_backtest_algorithms
+from backend.backtesting_service import BestPairSearchRunner, BacktestJobRunner, MAX_BACKTEST_COMBINATIONS, exclude_test_only_year_candles, find_best_exact_seasonal_pair, list_backtest_algorithms
 from backend.config.database import get_database_url
 from backend.backtesting_python.download_binance_klines import (
     MARKET_PREFIX,
@@ -28,28 +29,53 @@ from backend.backtesting_python.download_yahoo_ohlcv import (
     download_to_csv,
     normalize_interval,
 )
-from backend.integrations.notifications import TelegramNotifier
+from backend.integrations.billing import (
+    BillingProviderConfigurationError,
+    BillingProviderError,
+    BillingProviderNotReadyError,
+    build_stub_mercadopago_payload,
+    create_checkout as create_provider_checkout,
+    get_provider_catalog,
+)
+from backend.integrations.notifications import EmailNotifier, TelegramNotifier
 from backend.persistence.database import (
+    activate_user_billing_subscription,
+    authenticate_user,
     capture_custom_algorithm_optimization,
+    cancel_user_billing_subscription,
+    create_email_recipient,
+    create_billing_checkout_session,
     create_compound_strategy,
     create_custom_algorithm,
     create_telegram_chat,
+    create_user,
     delete_backtest_job,
     delete_custom_algorithm,
+    delete_email_recipient,
     delete_telegram_chat,
+    get_active_billing_plan,
     get_backtest_job,
+    get_email_settings,
     get_telegram_delivery_config,
     get_telegram_settings,
+    get_user_billing_overview,
+    get_user_by_id,
+    get_user_by_slug,
     init_db,
     list_algorithms,
     list_backtest_jobs,
     list_compound_strategies,
     list_signals,
+    list_users,
+    record_billing_webhook_event,
+    save_email_settings,
     save_telegram_settings,
     set_algorithm_compound_enabled,
     set_algorithm_enabled,
     update_compound_strategy,
     update_custom_algorithm,
+    update_email_recipient,
+    update_user,
     update_telegram_chat,
 )
 from backend.runtime import SignalRuntime
@@ -132,6 +158,62 @@ DEFAULT_BINANCE_SYMBOL_SUGGESTIONS = [
     "XMRUSDT",
     "SHIBUSDT",
 ]
+
+I18N_MESSAGES = {
+    "invalid_credentials": {
+        "es": "Credenciales inválidas",
+        "en": "Invalid credentials",
+        "pt-BR": "Credenciais inválidas",
+    },
+    "no_active_premium_plan": {
+        "es": "No hay un plan premium activo configurado",
+        "en": "There is no active premium plan configured",
+        "pt-BR": "Não há um plano premium ativo configurado",
+    },
+    "billing_dev_disabled": {
+        "es": "BILLING_DEV_MODE no está habilitado",
+        "en": "BILLING_DEV_MODE is not enabled",
+        "pt-BR": "BILLING_DEV_MODE não está habilitado",
+    },
+    "compound_strategy_not_found": {
+        "es": "Estrategia compuesta no encontrada",
+        "en": "Compound strategy not found",
+        "pt-BR": "Estratégia composta não encontrada",
+    },
+    "algorithm_toggle_required": {
+        "es": "El campo 'enabled' o 'compound_enabled' es obligatorio",
+        "en": "Field 'enabled' or 'compound_enabled' is required",
+        "pt-BR": "O campo 'enabled' ou 'compound_enabled' é obrigatório",
+    },
+    "algorithm_not_found": {
+        "es": "Algoritmo no encontrado",
+        "en": "Algorithm not found",
+        "pt-BR": "Algoritmo não encontrado",
+    },
+}
+
+
+def _normalize_request_locale(value: str | None) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized.startswith("pt"):
+        return "pt-BR"
+    if normalized.startswith("en"):
+        return "en"
+    return "es"
+
+
+def get_request_locale() -> str:
+    explicit_locale = request.headers.get("x-locale")
+    if explicit_locale:
+        return _normalize_request_locale(explicit_locale)
+    accept_language = request.headers.get("accept-language") or ""
+    primary = accept_language.split(",", 1)[0]
+    return _normalize_request_locale(primary)
+
+
+def tr(message_key: str) -> str:
+    locale = get_request_locale()
+    return I18N_MESSAGES.get(message_key, {}).get(locale) or I18N_MESSAGES.get(message_key, {}).get("es") or message_key
 BINANCE_INTERVAL_CHOICES = [
     {"id": "1d", "label": "1D"},
     {"id": "4h", "label": "4H"},
@@ -155,6 +237,7 @@ def list_chart_datasets() -> list[dict[str, str]]:
             parts = csv_path.stem.split("_")
             if len(parts) < 3:
                 continue
+            stat = csv_path.stat()
             symbol = parts[0].upper()
             timeframe = parts[1].lower()
             market = "_".join(parts[2:]).lower()
@@ -169,6 +252,7 @@ def list_chart_datasets() -> list[dict[str, str]]:
                     "market": market,
                     "asset_class": str(spec["asset_class"]),
                     "tags": normalize_batch_tags(metadata.get("tags", [])),
+                    "updated_at": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
                 }
             )
     datasets.sort(key=lambda item: (item["asset_class"], item["symbol"], item["timeframe"], item["market"]))
@@ -187,6 +271,7 @@ def resolve_chart_dataset(dataset_id: str) -> tuple[dict[str, str], Path] | None
             parts = csv_path.stem.split("_")
             if len(parts) < 3:
                 return None
+            stat = csv_path.stat()
             metadata = {
                 "id": current_id,
                 "label": f"{parts[0].upper()} Â· {parts[1].upper()} Â· {'_'.join(parts[2:]).lower()}",
@@ -194,9 +279,26 @@ def resolve_chart_dataset(dataset_id: str) -> tuple[dict[str, str], Path] | None
                 "timeframe": parts[1].lower(),
                 "market": "_".join(parts[2:]).lower(),
                 "asset_class": str(spec["asset_class"]),
+                "updated_at": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
             }
             return metadata, csv_path
     return None
+
+
+@lru_cache(maxsize=32)
+def load_chart_dataset_candles_cached(csv_path: str, modified_time_ns: int) -> tuple[dict[str, object], ...]:
+    candles = load_ohlcv_csv(csv_path)
+    return tuple(
+        {
+            "timestamp": candle.timestamp,
+            "open": candle.open,
+            "high": candle.high,
+            "low": candle.low,
+            "close": candle.close,
+            "volume": candle.volume,
+        }
+        for candle in candles
+    )
 
 
 def load_chart_dataset(dataset_id: str) -> dict[str, object] | None:
@@ -204,20 +306,11 @@ def load_chart_dataset(dataset_id: str) -> dict[str, object] | None:
     if resolved is None:
         return None
     metadata, csv_path = resolved
-    candles = load_ohlcv_csv(csv_path)
+    stat = csv_path.stat()
+    candles = load_chart_dataset_candles_cached(str(csv_path), int(stat.st_mtime_ns))
     return {
         "dataset": metadata,
-        "candles": [
-            {
-                "timestamp": candle.timestamp,
-                "open": candle.open,
-                "high": candle.high,
-                "low": candle.low,
-                "close": candle.close,
-                "volume": candle.volume,
-            }
-            for candle in candles
-        ],
+        "candles": [dict(candle) for candle in candles],
     }
 
 
@@ -796,6 +889,12 @@ def normalize_custom_algorithm_payload(payload: dict[str, Any]) -> dict[str, Any
     )
     take_profit_start_rule, take_profit_end_rule = normalize_exit_window(params, "take_profit")
     stop_loss_start_rule, stop_loss_end_rule = normalize_exit_window(params, "stop_loss")
+    weighted_average_enabled = bool(params.get("weighted_average_enabled", False))
+    std_dev_score_enabled = bool(params.get("std_dev_score_enabled", False))
+    try:
+        weighted_average_intensity = float(params.get("weighted_average_intensity", 50) or 0)
+    except (TypeError, ValueError):
+        raise ValueError("weighted_average_intensity debe ser un numero entre 0 y 100")
 
     normalized_params = {
         "use_longs": bool(params.get("use_longs", True)),
@@ -842,6 +941,9 @@ def normalize_custom_algorithm_payload(payload: dict[str, Any]) -> dict[str, Any
         "stop_loss_start_month": stop_loss_start_rule["month"],
         "stop_loss_end_day": stop_loss_end_rule["day"],
         "stop_loss_end_month": stop_loss_end_rule["month"],
+        "weighted_average_enabled": weighted_average_enabled,
+        "weighted_average_intensity": weighted_average_intensity,
+        "std_dev_score_enabled": std_dev_score_enabled,
         "dataset_id": dataset["id"],
         "parameter_modes": parameter_modes,
         "parameter_ranges": parameter_ranges,
@@ -876,6 +978,8 @@ def normalize_custom_algorithm_payload(payload: dict[str, Any]) -> dict[str, Any
             raise ValueError("Debes indicar al menos una fecha recurrente MM-DD")
         for item in normalized_params["allowed_calendar_dates"]:
             datetime.strptime(item, "%m-%d")
+    if normalized_params["weighted_average_intensity"] < 0 or normalized_params["weighted_average_intensity"] > 100:
+        raise ValueError("weighted_average_intensity debe estar entre 0 y 100")
     for field_name in ("take_profit_value", "stop_loss_value"):
         paired_type = "take_profit_type" if field_name == "take_profit_value" else "stop_loss_type"
         if normalized_params[paired_type] not in {"none", "parameter", "date"} and normalized_params[field_name] <= 0:
@@ -1184,8 +1288,29 @@ def parse_env_bool(value: str | None) -> bool | None:
     return None
 
 
-def seed_telegram_settings_from_env(database_url: str) -> None:
-    current = get_telegram_delivery_config(database_url)
+class AuthenticationError(Exception):
+    pass
+
+
+def get_request_user() -> dict[str, object]:
+    current_user = get_user_by_id(DATABASE_URL, session.get("user_id"))
+    if current_user is None:
+        session.clear()
+        raise AuthenticationError("Sesion no autenticada")
+    return current_user
+
+
+def require_admin_user(current_user: dict[str, object]) -> None:
+    if str(current_user.get("role") or "") != "admin":
+        raise PermissionError("Solo los administradores pueden acceder a esta funcionalidad")
+
+
+def seed_alert_settings_from_env(database_url: str) -> None:
+    admin_user = get_user_by_slug(database_url, "admin")
+    if admin_user is None:
+        return
+    admin_user_id = int(admin_user["id"])
+    current = get_telegram_delivery_config(database_url, user_id=admin_user_id)
     env_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     env_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     env_chat_name = os.environ.get("TELEGRAM_CHAT_NAME", "").strip() or "Principal"
@@ -1200,18 +1325,32 @@ def seed_telegram_settings_from_env(database_url: str) -> None:
     ):
         save_telegram_settings(
             database_url,
+            user_id=admin_user_id,
             enabled=bool(next_enabled),
             bot_token=next_token,
         )
     if env_chat_id:
-        create_telegram_chat(database_url, name=env_chat_name, chat_id=env_chat_id, enabled=True)
+        create_telegram_chat(database_url, user_id=admin_user_id, name=env_chat_name, chat_id=env_chat_id, enabled=True)
+
+    env_email_enabled = parse_env_bool(os.environ.get("EMAIL_ALERTS_ENABLED"))
+    env_email_to = [item.strip() for item in str(os.environ.get("EMAIL_ALERTS_TO") or "").split(",") if item.strip()]
+    env_subject_prefix = str(os.environ.get("EMAIL_SUBJECT_PREFIX") or "SimpleSeasonal").strip() or "SimpleSeasonal"
+    current_email = get_email_settings(database_url, user_id=admin_user_id)
+    next_email_enabled = bool(env_email_enabled) if env_email_enabled is not None else bool(current_email.get("enabled"))
+    if next_email_enabled != bool(current_email.get("enabled")) or env_subject_prefix != str(current_email.get("subject_prefix") or ""):
+        save_email_settings(database_url, user_id=admin_user_id, enabled=next_email_enabled, subject_prefix=env_subject_prefix)
+    for email_address in env_email_to:
+        create_email_recipient(database_url, user_id=admin_user_id, name=email_address, email=email_address, enabled=True)
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    CORS(app)
+    app.config["SECRET_KEY"] = os.environ.get("SIMPLESEASONAL_SECRET_KEY", "simple-seasonal-dev-secret")
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    CORS(app, supports_credentials=True)
     init_db(DATABASE_URL)
-    seed_telegram_settings_from_env(DATABASE_URL)
+    seed_alert_settings_from_env(DATABASE_URL)
 
     runtime = SignalRuntime(DATABASE_URL)
     backtest_runner = BacktestJobRunner(DATABASE_URL)
@@ -1224,27 +1363,213 @@ def create_app() -> Flask:
     app.config["backtest_runner"] = backtest_runner
     app.config["best_pair_runner"] = best_pair_runner
 
+    @app.errorhandler(AuthenticationError)
+    def handle_authentication_error(exc: AuthenticationError) -> tuple:
+        return jsonify({"error": str(exc)}), 401
+
     @app.get("/api/health")
     def health() -> tuple:
         return jsonify({"status": "ok"})
 
+    @app.get("/api/auth/session")
+    def auth_session() -> tuple:
+        return jsonify({"current_user": get_request_user()})
+
+    @app.post("/api/auth/login")
+    def auth_login() -> tuple:
+        payload = request.get_json(silent=True) or {}
+        identifier = str(payload.get("identifier") or payload.get("slug") or "").strip()
+        password = str(payload.get("password") or "")
+        user = authenticate_user(DATABASE_URL, identifier=identifier, password=password)
+        if user is None:
+            return jsonify({"error": tr("invalid_credentials")}), 401
+        session.clear()
+        session["user_id"] = int(user["id"])
+        session["user_slug"] = str(user["slug"])
+        return jsonify({"current_user": user})
+
+    @app.post("/api/auth/logout")
+    def auth_logout() -> tuple:
+        session.clear()
+        return jsonify({"ok": True})
+
+    @app.get("/api/users/context")
+    def users_context() -> tuple:
+        current_user = get_request_user()
+        return jsonify({
+            "current_user": current_user,
+            "users": list_users(DATABASE_URL) if str(current_user.get("role") or "") == "admin" else [current_user],
+        })
+
+    @app.get("/api/billing/status")
+    def billing_status() -> tuple:
+        current_user = get_request_user()
+        overview = get_user_billing_overview(DATABASE_URL, user_id=int(current_user["id"]))
+        overview["providers"] = get_provider_catalog()
+        overview["dev_mode"] = parse_env_bool(os.environ.get("BILLING_DEV_MODE")) is True
+        return jsonify(overview)
+
+    @app.post("/api/billing/checkout")
+    def billing_checkout() -> tuple:
+        current_user = get_request_user()
+        payload = request.get_json(silent=True) or {}
+        provider = str(payload.get("provider") or "").strip().lower()
+        plan = get_active_billing_plan(DATABASE_URL)
+        if plan is None:
+            return jsonify({"error": tr("no_active_premium_plan")}), 500
+        external_reference = f"draft-{current_user['id']}-{os.urandom(4).hex()}"
+        try:
+            provider_payload = create_provider_checkout(provider, external_reference=external_reference, plan=plan, user=current_user)
+            checkout = create_billing_checkout_session(
+                DATABASE_URL,
+                user_id=int(current_user["id"]),
+                provider=provider,
+                external_reference=external_reference,
+                checkout_url=str(provider_payload.get("checkout_url") or ""),
+                external_customer_id=str(provider_payload.get("external_customer_id") or ""),
+                external_subscription_id=str(provider_payload.get("external_subscription_id") or ""),
+                metadata=dict(provider_payload.get("metadata") or {}),
+            )
+        except BillingProviderConfigurationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except BillingProviderNotReadyError as exc:
+            if provider == "mercadopago":
+                stub_payload = build_stub_mercadopago_payload(external_reference=external_reference, plan=plan, user=current_user)
+                return jsonify({"error": str(exc), "provider_payload": stub_payload}), 501
+            return jsonify({"error": str(exc)}), 501
+        except BillingProviderError as exc:
+            return jsonify({"error": str(exc)}), 502
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(checkout), 201
+
+    @app.post("/api/billing/cancel")
+    def billing_cancel() -> tuple:
+        current_user = get_request_user()
+        try:
+            canceled = cancel_user_billing_subscription(DATABASE_URL, user_id=int(current_user["id"]))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"subscription": canceled})
+
+    @app.post("/api/billing/dev/activate")
+    def billing_dev_activate() -> tuple:
+        current_user = get_request_user()
+        if parse_env_bool(os.environ.get("BILLING_DEV_MODE")) is not True:
+            return jsonify({"error": tr("billing_dev_disabled")}), 403
+        payload = request.get_json(silent=True) or {}
+        try:
+            activated = activate_user_billing_subscription(
+                DATABASE_URL,
+                user_id=int(current_user["id"]),
+                provider=str(payload.get("provider") or "").strip().lower() or None,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"subscription": activated})
+
+    @app.post("/api/billing/webhooks/<provider>")
+    def billing_webhook(provider: str) -> tuple:
+        raw_payload = request.get_json(silent=True)
+        signature = str(request.headers.get("paypal-transmission-sig") or request.headers.get("x-signature") or "")
+        event_type = str((raw_payload or {}).get("event_type") or (raw_payload or {}).get("type") or "unknown")
+        external_event_id = str((raw_payload or {}).get("id") or request.headers.get("x-request-id") or "")
+        try:
+            event_row = record_billing_webhook_event(
+                DATABASE_URL,
+                provider=provider,
+                event_type=event_type,
+                external_event_id=external_event_id,
+                signature=signature,
+                payload=raw_payload if isinstance(raw_payload, (dict, list)) else {"raw": raw_payload},
+                status="ignored",
+                error_text="Webhook registrado. Falta procesador de eventos para este proveedor.",
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True, "event": event_row}), 202
+
+    @app.post("/api/users")
+    def create_user_endpoint() -> tuple:
+        try:
+            current_user = get_request_user()
+            require_admin_user(current_user)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        payload = request.get_json(silent=True) or {}
+        try:
+            created = create_user(
+                DATABASE_URL,
+                slug=str(payload.get("slug") or payload.get("name") or ""),
+                name=str(payload.get("name") or ""),
+                password=str(payload.get("password") or ""),
+                role=str(payload.get("role") or "user"),
+                email=str(payload.get("email") or ""),
+                account_tier=str(payload.get("account_tier") or "normal"),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(created), 201
+
+    @app.put("/api/users/<int:user_id>")
+    def update_user_endpoint(user_id: int) -> tuple:
+        try:
+            current_user = get_request_user()
+            require_admin_user(current_user)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        payload = request.get_json(silent=True) or {}
+        try:
+            updated = update_user(
+                DATABASE_URL,
+                user_id=user_id,
+                slug=str(payload.get("slug") or payload.get("name") or ""),
+                name=str(payload.get("name") or ""),
+                password=str(payload.get("password") or ""),
+                role=str(payload.get("role") or "user"),
+                email=str(payload.get("email") or ""),
+                account_tier=str(payload.get("account_tier") or "normal"),
+            )
+        except ValueError as exc:
+            status = 404 if str(exc) == "Usuario no encontrado" else 400
+            return jsonify({"error": str(exc)}), status
+        return jsonify(updated)
+
     @app.get("/api/algorithms")
     def algorithms() -> tuple:
-        return jsonify(list_algorithms(DATABASE_URL))
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        return jsonify(list_algorithms(DATABASE_URL, user_id=int(current_user["id"])))
 
     @app.get("/api/compound-strategies")
     def compound_strategies() -> tuple:
-        return jsonify(list_compound_strategies(DATABASE_URL))
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        return jsonify(list_compound_strategies(DATABASE_URL, owner_user_id=int(current_user["id"])))
 
     @app.post("/api/compound-strategies")
     def create_compound_strategy_endpoint() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         try:
             strategy = create_compound_strategy(
                 DATABASE_URL,
+                owner_user_id=int(current_user["id"]),
                 name=str(payload.get("name") or ""),
                 description=str(payload.get("description") or ""),
                 algorithm_slugs=list(payload.get("algorithm_slugs") or []),
+                overlap_rules=dict(payload.get("overlap_rules") or {}),
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -1252,40 +1577,54 @@ def create_app() -> Flask:
 
     @app.put("/api/compound-strategies/<slug>")
     def update_compound_strategy_endpoint(slug: str) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         try:
             strategy = update_compound_strategy(
                 DATABASE_URL,
+                owner_user_id=int(current_user["id"]),
                 slug=slug,
                 name=str(payload.get("name") or ""),
                 description=str(payload.get("description") or ""),
                 algorithm_slugs=list(payload.get("algorithm_slugs") or []),
+                overlap_rules=dict(payload.get("overlap_rules") or {}),
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         if strategy is None:
-            return jsonify({"error": "Compound strategy not found"}), 404
+            return jsonify({"error": tr("compound_strategy_not_found")}), 404
         return jsonify(strategy)
 
     @app.patch("/api/algorithms/<slug>")
     def update_algorithm(slug: str) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         if "enabled" not in payload and "compound_enabled" not in payload:
-            return jsonify({"error": "Field 'enabled' or 'compound_enabled' is required"}), 400
+            return jsonify({"error": tr("algorithm_toggle_required")}), 400
         try:
             algorithm = None
             if "compound_enabled" in payload:
-                algorithm = set_algorithm_compound_enabled(DATABASE_URL, slug, bool(payload["compound_enabled"]))
+                algorithm = set_algorithm_compound_enabled(DATABASE_URL, slug, bool(payload["compound_enabled"]), actor_user_id=int(current_user["id"]), actor_role=str(current_user["role"]))
             if "enabled" in payload:
-                algorithm = set_algorithm_enabled(DATABASE_URL, slug, bool(payload["enabled"]))
+                algorithm = set_algorithm_enabled(DATABASE_URL, slug, bool(payload["enabled"]), actor_user_id=int(current_user["id"]), actor_role=str(current_user["role"]))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         if algorithm is None:
-            return jsonify({"error": "Algorithm not found"}), 404
+            return jsonify({"error": tr("algorithm_not_found")}), 404
         return jsonify(algorithm)
 
     @app.post("/api/algorithms/<slug>/optimization-capture")
     def capture_algorithm_optimization(slug: str) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         best_parameters = payload.get("best_parameters") or {}
         optimization_summary = payload.get("optimization_summary") or {}
@@ -1296,6 +1635,7 @@ def create_app() -> Flask:
         try:
             algorithm = capture_custom_algorithm_optimization(
                 DATABASE_URL,
+                actor_user_id=int(current_user["id"]),
                 slug=slug,
                 best_parameters=best_parameters,
                 optimization_summary=optimization_summary,
@@ -1308,11 +1648,16 @@ def create_app() -> Flask:
 
     @app.post("/api/algorithms/custom")
     def create_custom_algorithm_endpoint() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         try:
             normalized = normalize_custom_algorithm_payload(payload)
             algorithm = create_custom_algorithm(
                 DATABASE_URL,
+                owner_user_id=int(current_user["id"]),
                 name=str(normalized["name"]),
                 description=str(normalized["description"]),
                 symbol=str(normalized["symbol"]),
@@ -1329,11 +1674,16 @@ def create_app() -> Flask:
 
     @app.put("/api/algorithms/custom/<slug>")
     def update_custom_algorithm_endpoint(slug: str) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         try:
             normalized = normalize_custom_algorithm_payload(payload)
             algorithm = update_custom_algorithm(
                 DATABASE_URL,
+                actor_user_id=int(current_user["id"]),
                 slug=slug,
                 name=str(normalized["name"]),
                 description=str(normalized["description"]),
@@ -1353,7 +1703,11 @@ def create_app() -> Flask:
     @app.delete("/api/algorithms/custom/<slug>")
     def delete_custom_algorithm_endpoint(slug: str) -> tuple:
         try:
-            deleted = delete_custom_algorithm(DATABASE_URL, slug)
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        try:
+            deleted = delete_custom_algorithm(DATABASE_URL, slug, actor_user_id=int(current_user["id"]))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         if not deleted:
@@ -1362,18 +1716,33 @@ def create_app() -> Flask:
 
     @app.post("/api/runtime/run-once")
     def run_once() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         runtime.run_once()
         return jsonify({"status": "executed"})
 
     @app.get("/api/settings/telegram")
     def telegram_settings() -> tuple:
-        return jsonify(get_telegram_settings(DATABASE_URL))
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        return jsonify(get_telegram_settings(DATABASE_URL, user_id=int(current_user["id"])))
 
     @app.put("/api/settings/telegram")
     def update_telegram_settings() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         settings = save_telegram_settings(
             DATABASE_URL,
+            user_id=int(current_user["id"]),
             enabled=bool(payload.get("enabled", False)),
             bot_token=(str(payload.get("bot_token")).strip() if "bot_token" in payload else None),
         )
@@ -1381,6 +1750,10 @@ def create_app() -> Flask:
 
     @app.post("/api/settings/telegram/chats")
     def add_telegram_chat() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         name = str(payload.get("name", "")).strip()
         chat_id = str(payload.get("chat_id", "")).strip()
@@ -1388,17 +1761,22 @@ def create_app() -> Flask:
         if not name or not chat_id:
             return jsonify({"error": "Name y chat_id son obligatorios"}), 400
         try:
-            chat = create_telegram_chat(DATABASE_URL, name=name, chat_id=chat_id, enabled=enabled)
+            chat = create_telegram_chat(DATABASE_URL, user_id=int(current_user["id"]), name=name, chat_id=chat_id, enabled=enabled)
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(chat), 201
 
     @app.patch("/api/settings/telegram/chats/<int:chat_row_id>")
     def patch_telegram_chat(chat_row_id: int) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         chat = update_telegram_chat(
             DATABASE_URL,
             chat_row_id,
+            user_id=int(current_user["id"]),
             name=(str(payload.get("name")).strip() if "name" in payload else None),
             enabled=(bool(payload["enabled"]) if "enabled" in payload else None),
         )
@@ -1408,14 +1786,22 @@ def create_app() -> Flask:
 
     @app.delete("/api/settings/telegram/chats/<int:chat_row_id>")
     def remove_telegram_chat(chat_row_id: int) -> tuple:
-        deleted = delete_telegram_chat(DATABASE_URL, chat_row_id)
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        deleted = delete_telegram_chat(DATABASE_URL, chat_row_id, user_id=int(current_user["id"]))
         if not deleted:
             return jsonify({"error": "Chat not found"}), 404
         return jsonify({"status": "deleted"})
 
     @app.post("/api/settings/telegram/ping")
     def ping_telegram() -> tuple:
-        current = get_telegram_delivery_config(DATABASE_URL)
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        current = get_telegram_delivery_config(DATABASE_URL, user_id=int(current_user["id"]))
         bot_token = str(current.get("bot_token") or "").strip()
         enabled_chats = [chat for chat in current.get("chats", []) if chat.get("enabled")]
         if not bot_token:
@@ -1430,10 +1816,111 @@ def create_app() -> Flask:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"status": "sent", "sent_to": [chat["name"] for chat in enabled_chats]})
 
+    @app.get("/api/settings/email")
+    def email_settings() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        return jsonify(get_email_settings(DATABASE_URL, user_id=int(current_user["id"])))
+
+    @app.put("/api/settings/email")
+    def update_email_settings_endpoint() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        payload = request.get_json(silent=True) or {}
+        settings = save_email_settings(
+            DATABASE_URL,
+            user_id=int(current_user["id"]),
+            enabled=bool(payload.get("enabled", False)),
+            subject_prefix=(str(payload.get("subject_prefix")).strip() if "subject_prefix" in payload else None),
+        )
+        return jsonify(settings)
+
+    @app.post("/api/settings/email/recipients")
+    def add_email_recipient() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        payload = request.get_json(silent=True) or {}
+        try:
+            recipient = create_email_recipient(
+                DATABASE_URL,
+                user_id=int(current_user["id"]),
+                name=str(payload.get("name") or "").strip(),
+                email=str(payload.get("email") or "").strip(),
+                enabled=bool(payload.get("enabled", True)),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(recipient), 201
+
+    @app.patch("/api/settings/email/recipients/<int:recipient_row_id>")
+    def patch_email_recipient(recipient_row_id: int) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        payload = request.get_json(silent=True) or {}
+        recipient = update_email_recipient(
+            DATABASE_URL,
+            recipient_row_id,
+            user_id=int(current_user["id"]),
+            name=(str(payload.get("name")).strip() if "name" in payload else None),
+            enabled=(bool(payload["enabled"]) if "enabled" in payload else None),
+        )
+        if recipient is None:
+            return jsonify({"error": "Recipient not found"}), 404
+        return jsonify(recipient)
+
+    @app.delete("/api/settings/email/recipients/<int:recipient_row_id>")
+    def remove_email_recipient(recipient_row_id: int) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        deleted = delete_email_recipient(DATABASE_URL, recipient_row_id, user_id=int(current_user["id"]))
+        if not deleted:
+            return jsonify({"error": "Recipient not found"}), 404
+        return jsonify({"status": "deleted"})
+
+    @app.post("/api/settings/email/ping")
+    def ping_email() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        current = get_email_settings(DATABASE_URL, user_id=int(current_user["id"]))
+        recipients = [str(item.get("email") or "").strip() for item in current.get("recipients", []) if item.get("enabled")]
+        if not recipients:
+            return jsonify({"error": "No hay destinatarios de email habilitados"}), 400
+        subject_prefix = str(current.get("subject_prefix") or "SimpleSeasonal").strip() or "SimpleSeasonal"
+        try:
+            notifier = EmailNotifier(
+                enabled=True,
+                use_tls=parse_env_bool(os.environ.get("SMTP_USE_TLS")) is not False,
+                use_ssl=bool(parse_env_bool(os.environ.get("SMTP_USE_SSL"))),
+            )
+            notifier.send(
+                f"{subject_prefix} | Ping OK",
+                "SimpleSeasonal ping OK. La configuracion de email esta operativa.",
+                recipients,
+            )
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 502
+        return jsonify({"status": "sent", "sent_to": recipients})
+
     @app.get("/api/signals")
     def signals() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         limit = int(request.args.get("limit", 100))
-        return jsonify(list_signals(DATABASE_URL, limit=limit))
+        return jsonify(list_signals(DATABASE_URL, limit=limit, owner_user_id=int(current_user["id"])))
 
     @app.get("/api/charts/catalog")
     def chart_catalog() -> tuple:
@@ -1441,9 +1928,13 @@ def create_app() -> Flask:
 
     @app.get("/api/backtests/catalog")
     def backtest_catalog() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         return jsonify(
             {
-                "algorithms": list_backtest_algorithms(DATABASE_URL),
+                "algorithms": list_backtest_algorithms(DATABASE_URL, user_id=int(current_user["id"])),
                 "datasets": list_chart_datasets(),
                 "tags": read_batch_tag_registry(),
                 "max_combinations": MAX_BACKTEST_COMBINATIONS,
@@ -1452,18 +1943,30 @@ def create_app() -> Flask:
 
     @app.get("/api/batches/yahoo/catalog")
     def yahoo_batch_catalog() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         return jsonify(
             {
-                "symbols": collect_yahoo_symbol_suggestions(),
-                "intervals": YAHOO_INTERVAL_CHOICES,
-                "intraday_limit_days": MAX_INTRADAY_LOOKBACK.days,
-                "recommended_intraday_days": DEFAULT_INTRADAY_LOOKBACK_DAYS,
+                "symbols": batch_service.collect_yahoo_symbol_suggestions(),
+                "intervals": batch_service.YAHOO_INTERVAL_CHOICES,
+                "intraday_limit_days": batch_service.MAX_INTRADAY_LOOKBACK.days,
+                "recommended_intraday_days": batch_service.DEFAULT_INTRADAY_LOOKBACK_DAYS,
                 "warning": "Yahoo Finance intradia no permite superar aproximadamente 60 dias. Para 30m y 1h la descarga automatica usa una ventana segura de 58 dias.",
             }
         )
 
     @app.get("/api/batches")
     def batches_index() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         source = str(request.args.get("source", "")).strip()
         market = str(request.args.get("market", "")).strip()
         interval = str(request.args.get("interval", "")).strip()
@@ -1477,15 +1980,16 @@ def create_app() -> Flask:
         except (TypeError, ValueError):
             page_size = 15
 
-        all_rows = list_local_batches()
+        all_rows = batch_service.list_local_batches()
         filtered_rows = filter_local_batches(all_rows, source=source, market=market, interval=interval, tag=tag)
         paged_rows, resolved_page, resolved_page_size, total_pages = paginate_batch_rows(filtered_rows, page, page_size)
 
         return jsonify(
             {
                 "items": paged_rows,
-                "tags": read_batch_tag_registry(),
+            "tags": batch_service.read_batch_tag_registry(),
                 "filter_options": build_batch_filter_options(all_rows),
+            "automation": batch_service.get_automation_overview(),
                 "page": resolved_page,
                 "page_size": resolved_page_size,
                 "total_items": len(filtered_rows),
@@ -1495,42 +1999,111 @@ def create_app() -> Flask:
 
     @app.post("/api/batches/tags")
     def create_batches_tag() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         payload = request.get_json(silent=True) or {}
         name = str(payload.get("name", "")).strip()
         try:
-            tags = create_batch_tag(name)
+            tags = batch_service.create_batch_tag(name)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify({"tags": tags}), 201
 
     @app.patch("/api/batches/metadata")
     def patch_batch_metadata() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         payload = request.get_json(silent=True) or {}
         path = str(payload.get("path", "")).strip()
         tags = payload.get("tags", [])
         try:
-            item = update_batch_metadata(path, tags=tags if isinstance(tags, list) else [])
+            item = batch_service.update_batch_metadata(path, tags=tags if isinstance(tags, list) else [])
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(item)
 
+    @app.get("/api/batches/automation/status")
+    def batches_automation_status() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        return jsonify(batch_service.get_automation_overview())
+
+    @app.patch("/api/batches/automation/config")
+    def patch_batch_automation_config() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        payload = request.get_json(silent=True) or {}
+        path = str(payload.get("path", "")).strip()
+        enabled = bool(payload.get("enabled", False))
+        start_month = str(payload.get("start_month", "")).strip()
+        try:
+            item = batch_service.update_batch_automation(path, enabled=enabled, start_month=start_month)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(item)
+
+    @app.post("/api/batches/automation/run")
+    def run_batches_automation() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        try:
+            summary = batch_service.run_daily_batch_automation()
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except Exception as exc:
+            LOGGER.exception("Batch automation failed")
+            return jsonify({"error": str(exc)}), 502
+        return jsonify(summary), 201
+
     @app.get("/api/batches/yahoo/status")
     def yahoo_batch_status() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         symbol = str(request.args.get("symbol", "")).strip()
         interval = str(request.args.get("interval", "1d")).strip()
         try:
-            payload = build_yahoo_batch_status(symbol, interval)
+            payload = batch_service.build_yahoo_batch_status(symbol, interval)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(payload)
 
     @app.post("/api/batches/yahoo/download")
     def yahoo_batch_download() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         payload = request.get_json(silent=True) or {}
         symbol = str(payload.get("symbol", "")).strip()
         interval = str(payload.get("interval", "1d")).strip()
         try:
-            result = download_yahoo_batch(symbol, interval)
+            result = batch_service.download_yahoo_batch(symbol, interval)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
@@ -1540,13 +2113,19 @@ def create_app() -> Flask:
 
     @app.get("/api/batches/binance/catalog")
     def binance_batch_catalog() -> tuple:
-        end_month = current_month_label()
-        start_month = subtract_months(end_month, 11)
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        end_month = batch_service.current_month_label()
+        start_month = batch_service.subtract_months(end_month, 11)
         return jsonify(
             {
-                "symbols": collect_binance_symbol_suggestions(),
-                "intervals": BINANCE_INTERVAL_CHOICES,
-                "markets": BINANCE_MARKET_CHOICES,
+                "symbols": batch_service.collect_binance_symbol_suggestions(),
+                "intervals": batch_service.BINANCE_INTERVAL_CHOICES,
+                "markets": batch_service.BINANCE_MARKET_CHOICES,
                 "default_start_month": start_month,
                 "default_end_month": end_month,
                 "warning": "Binance descarga archivos mensuales por mercado e intervalo. Si eliges muchos meses, la descarga tardara mas y el CSV crecera bastante.",
@@ -1555,19 +2134,31 @@ def create_app() -> Flask:
 
     @app.get("/api/batches/binance/status")
     def binance_batch_status() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         symbol = str(request.args.get("symbol", "")).strip()
         interval = str(request.args.get("interval", "1d")).strip()
         market = str(request.args.get("market", "spot")).strip()
         start_month = str(request.args.get("start_month", "")).strip()
         end_month = str(request.args.get("end_month", "")).strip()
         try:
-            payload = build_binance_batch_status(symbol, interval, market, start_month, end_month)
+            payload = batch_service.build_binance_batch_status(symbol, interval, market, start_month, end_month)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(payload)
 
     @app.post("/api/batches/binance/download")
     def binance_batch_download() -> tuple:
+        try:
+            require_admin_user(get_request_user())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         payload = request.get_json(silent=True) or {}
         symbol = str(payload.get("symbol", "")).strip()
         interval = str(payload.get("interval", "1d")).strip()
@@ -1575,7 +2166,7 @@ def create_app() -> Flask:
         start_month = str(payload.get("start_month", "")).strip()
         end_month = str(payload.get("end_month", "")).strip()
         try:
-            result = download_binance_batch(symbol, interval, market, start_month, end_month)
+            result = batch_service.download_binance_batch(symbol, interval, market, start_month, end_month)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
@@ -1585,6 +2176,10 @@ def create_app() -> Flask:
 
     @app.get("/api/backtests/jobs")
     def backtest_jobs() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         raw_limit = str(request.args.get("limit") or "").strip()
         raw_detail = str(request.args.get("detail") or request.args.get("include_result") or "").strip().lower()
         limit = 200
@@ -1594,11 +2189,29 @@ def create_app() -> Flask:
             except ValueError:
                 return jsonify({"error": "limit invalido"}), 400
         include_full_result = raw_detail in {"1", "true", "full", "detail"}
-        return jsonify(list_backtest_jobs(DATABASE_URL, limit=limit, include_full_result=include_full_result))
+        include_legacy_shared = str(current_user.get("role") or "") == "admin"
+        return jsonify(
+            list_backtest_jobs(
+                DATABASE_URL,
+                limit=limit,
+                owner_user_id=int(current_user["id"]),
+                include_full_result=include_full_result,
+                include_legacy_shared=include_legacy_shared,
+            )
+        )
 
     @app.get("/api/backtests/jobs/<job_id>")
     def backtest_job_detail(job_id: str) -> tuple:
-        job = get_backtest_job(DATABASE_URL, job_id)
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        job = get_backtest_job(
+            DATABASE_URL,
+            job_id,
+            owner_user_id=int(current_user["id"]),
+            include_legacy_shared=str(current_user.get("role") or "") == "admin",
+        )
         if job is None:
             return jsonify({"error": "Job no encontrado"}), 404
         return jsonify(job)
@@ -1606,7 +2219,16 @@ def create_app() -> Flask:
     @app.delete("/api/backtests/jobs/<job_id>")
     def delete_backtest_job_endpoint(job_id: str) -> tuple:
         try:
-            deleted = delete_backtest_job(DATABASE_URL, job_id)
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
+        try:
+            deleted = delete_backtest_job(
+                DATABASE_URL,
+                job_id,
+                owner_user_id=int(current_user["id"]),
+                include_legacy_shared=str(current_user.get("role") or "") == "admin",
+            )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         if not deleted:
@@ -1615,6 +2237,10 @@ def create_app() -> Flask:
 
     @app.post("/api/backtests/jobs")
     def create_backtest_job_endpoint() -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         algorithm_id = str(payload.get("algorithm_id", "")).strip()
         dataset_id = str(payload.get("dataset_id", "")).strip()
@@ -1626,7 +2252,7 @@ def create_app() -> Flask:
         if resolved is None:
             return jsonify({"error": "Dataset no encontrado"}), 404
         dataset, csv_path = resolved
-        linked_algorithm = next((item for item in list_algorithms(DATABASE_URL) if str(item.get("slug") or "") == algorithm_id), None)
+        linked_algorithm = next((item for item in list_algorithms(DATABASE_URL, user_id=int(current_user["id"])) if str(item.get("slug") or "") == algorithm_id), None)
         if linked_algorithm is not None and str(linked_algorithm.get("source_type") or "") == "custom_builder":
             linked_symbol = str(linked_algorithm.get("symbol") or "").strip().upper()
             linked_timeframe = str(linked_algorithm.get("timeframe") or "").strip().lower()
@@ -1645,6 +2271,7 @@ def create_app() -> Flask:
                 }
                 rebound = update_custom_algorithm(
                     DATABASE_URL,
+                    actor_user_id=int(current_user["id"]),
                     slug=str(linked_algorithm["slug"]),
                     name=str(linked_algorithm["name"]),
                     description=str(linked_algorithm.get("description") or ""),
@@ -1674,7 +2301,8 @@ def create_app() -> Flask:
                     "csv_path": str(csv_path),
                     "parameters": payload.get("parameters") or {},
                     "train_test": payload.get("train_test") or {},
-                }
+                },
+                owner_user_id=int(current_user["id"]),
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -1682,9 +2310,13 @@ def create_app() -> Flask:
 
     @app.post("/api/backtests/jobs/<job_id>/promote")
     def promote_backtest_job(job_id: str) -> tuple:
+        try:
+            current_user = get_request_user()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 404
         payload = request.get_json(silent=True) or {}
         try:
-            algorithm = backtest_runner.promote_job(job_id, custom_name=str(payload.get("name", "")))
+            algorithm = backtest_runner.promote_job(job_id, owner_user_id=int(current_user["id"]), custom_name=str(payload.get("name", "")))
         except ValueError as exc:
             message = str(exc)
             status_code = 404 if "no encontrado" in message.lower() else 400
@@ -1719,7 +2351,7 @@ def create_app() -> Flask:
         range_start = str(payload.get("range_start", "")).strip()
         range_end = str(payload.get("range_end", "")).strip()
         try:
-            candles = filter_candles_by_range(load_ohlcv_csv(csv_path), range_start, range_end)
+            candles = filter_candles_by_range(exclude_test_only_year_candles(load_ohlcv_csv(csv_path)), range_start, range_end)
             task = best_pair_runner.start_search(candles, base_params, entry_quarter=entry_quarter)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400

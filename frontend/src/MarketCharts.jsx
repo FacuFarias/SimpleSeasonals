@@ -259,14 +259,17 @@ function SummaryCard({ label, value, tone = 'neutral' }) {
 
 function PriceChart({ data, indicators }) {
   const containerRef = useRef(null)
+  const containerSize = useMeasuredElement(containerRef)
 
   useEffect(() => {
-    if (!containerRef.current || !data.length) {
+    if (!containerRef.current || !data.length || containerSize.width <= 0 || containerSize.height <= 0) {
       return undefined
     }
 
     const chart = createChart(containerRef.current, {
-      autoSize: true,
+      autoSize: false,
+      width: containerSize.width,
+      height: containerSize.height,
       layout: {
         background: { color: 'rgba(0, 0, 0, 0)' },
         textColor: '#c9d4ff',
@@ -341,7 +344,7 @@ function PriceChart({ data, indicators }) {
     return () => {
       chart.remove()
     }
-  }, [data, indicators])
+  }, [data, indicators, containerSize.height, containerSize.width])
 
   return <div ref={containerRef} className="price-chart-canvas" />
 }
@@ -491,9 +494,10 @@ function RefreshIcon() {
 
 function EquityChart({ data }) {
   const containerRef = useRef(null)
+  const containerSize = useMeasuredElement(containerRef)
 
   useEffect(() => {
-    if (!containerRef.current || !data.length) {
+    if (!containerRef.current || !data.length || containerSize.width <= 0 || containerSize.height <= 0) {
       return undefined
     }
 
@@ -501,7 +505,9 @@ function EquityChart({ data }) {
     const last = data[data.length - 1]?.equity || 0
     const positive = last >= first
     const chart = createChart(containerRef.current, {
-      autoSize: true,
+      autoSize: false,
+      width: containerSize.width,
+      height: containerSize.height,
       layout: {
         background: { color: 'rgba(0, 0, 0, 0)' },
         textColor: '#c9d4ff',
@@ -538,9 +544,45 @@ function EquityChart({ data }) {
     return () => {
       chart.remove()
     }
-  }, [data])
+  }, [data, containerSize.height, containerSize.width])
 
   return <div ref={containerRef} className="equity-chart-canvas" />
+}
+
+function useMeasuredElement(ref) {
+  const [size, setSize] = useState({ width: 0, height: 0 })
+
+  useEffect(() => {
+    const element = ref.current
+    if (!element) {
+      return undefined
+    }
+
+    const updateSize = () => {
+      const nextWidth = Math.round(element.clientWidth || 0)
+      const nextHeight = Math.round(element.clientHeight || 0)
+      setSize((current) => (
+        current.width === nextWidth && current.height === nextHeight
+          ? current
+          : { width: nextWidth, height: nextHeight }
+      ))
+    }
+
+    updateSize()
+
+    if (typeof ResizeObserver !== 'function') {
+      return undefined
+    }
+
+    const resizeObserver = new ResizeObserver(() => updateSize())
+    resizeObserver.observe(element)
+
+    return () => {
+      resizeObserver.disconnect()
+    }
+  }, [ref])
+
+  return size
 }
 
 function formatCurrency(value) {
